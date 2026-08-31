@@ -5039,6 +5039,7 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
 
         # non-durable responds 404
         self.assertEqual(resp.status_int, 404)
+        self.assertEqual(resp.status, '404 Not Found')
         self.assertEqual(len(log), self.policy.ec_ndata + 1)
         self.assertEqual([], self.app.logger.get_lines_for_level('error'))
 
@@ -5414,6 +5415,55 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
         self.assertEqual(resp.body, b'test')
         self.assertEqual(len(log), self.policy.ec_ndata + 2)
 
+    def test_GET_mixed_200_206_fragment_ranges_fails_late(self):
+        segment_size = self.policy.ec_segment_size
+        fragment_size = self.policy.fragment_size
+        test_body = b'test' * (2 * segment_size)
+        ec_stub = make_ec_object_stub(test_body, self.policy, None)
+        frag_archives = ec_stub['frags']
+        frag_archive_size = len(frag_archives[0])
+        range_start = segment_size
+        range_end = range_start + 3
+        headers = {
+            'Content-Type': 'text/plain',
+            'X-Backend-Data-Timestamp': '1',
+            'X-Backend-Durable-Timestamp': '1',
+            'X-Object-Sysmeta-Ec-Content-Length': len(test_body),
+            'X-Object-Sysmeta-Ec-Etag': ec_stub['etag'],
+            'X-Timestamp': Timestamp(self.ts()).normal,
+        }
+        responses = [
+            StubResponse(200, frag_archives[0], dict(
+                headers, **{'Content-Length': frag_archive_size}), 0),
+        ] + [
+            StubResponse(206,
+                         frag_archives[index][fragment_size:2 * fragment_size],
+                         dict(headers, **{
+                             'Content-Length': fragment_size,
+                             'Content-Range': 'bytes %s-%s/%s' % (
+                                 fragment_size, 2 * fragment_size - 1,
+                                 frag_archive_size),
+                         }), index)
+            for index in range(1, self.policy.ec_ndata + 1)
+        ]
+
+        def get_response(req):
+            return responses.pop(0) if responses else StubResponse(404)
+
+        req = swob.Request.blank(
+            '/v1/a/c/o', headers={'Range': 'bytes=%s-%s' % (
+                range_start, range_end)})
+        with capture_http_requests(get_response) as log:
+            resp = req.get_response(self.app)
+
+        # TODO(cgerrard): reject incompatible 200 and 206 fragment ranges
+        # while collecting response evidence. Currently ECAppIter discovers
+        # the incompatible fragment offsets and raises an internal error,
+        # without requesting the remaining compatible 206 fragment.
+        self.assertEqual(resp.status_int, 500)
+        self.assertEqual(self.policy.ec_ndata, len(log))
+        self.assertEqual(1, len(responses))
+
     def test_GET_with_range_unsatisfiable_mixed_success(self):
         responses = [
             StubResponse(416, frag_index=0),
@@ -5498,6 +5548,123 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
 
         self.assertEqual(resp.status_int, 412)
         self.assertEqual(len(log), 2 * 8)
+
+    def test_GET_incomplete_conditional_decision_returns_status(self):
+        decision_headers = {
+            'Etag': 'decision-etag',
+            'X-Backend-Data-Timestamp': '1',
+            'X-Backend-Durable-Timestamp': '1',
+            'X-Object-Sysmeta-Ec-Etag': 'decision-etag',
+            'X-Object-Sysmeta-Ec-Content-Length': '100',
+        }
+        requests = {
+            304: {'If-None-Match': '*'},
+            412: {'If-Match': 'not-the-etag'},
+            416: {'Range': 'bytes=100000-'},
+        }
+        for status, request_headers in requests.items():
+            responses = [
+                StubResponse(status, headers=decision_headers,
+                             frag_index=index)
+                for index in range(self.policy.ec_ndata - 1)]
+
+            def get_response(req):
+                return responses.pop(0) if responses else StubResponse(404)
+
+            with self.subTest(status=status):
+                req = swob.Request.blank('/v1/a/c/o', headers=request_headers)
+                with capture_http_requests(get_response) as log:
+                    resp = req.get_response(self.app)
+
+                # TODO: Is this really enough evidence for this response? We
+                # cannot rebuild it, so perhaps it should be a 503.
+                self.assertEqual(resp.status_int, status)
+                self.assertEqual(len(log), 2 * self.replicas())
+
+    def test_GET_complete_conditional_decision_continues_after_304_or_412(
+            self):
+        decision_headers = {
+            'Content-Length': '0',
+            'Etag': 'decision-etag',
+            'X-Backend-Data-Timestamp': '1',
+            'X-Backend-Durable-Timestamp': '1',
+            'X-Object-Sysmeta-Ec-Etag': 'decision-etag',
+            'X-Object-Sysmeta-Ec-Content-Length': '100',
+        }
+        requests = {
+            304: {'If-None-Match': '*'},
+            412: {'If-Match': 'not-the-etag'},
+        }
+        for status, request_headers in requests.items():
+            responses = [
+                StubResponse(status, headers=decision_headers,
+                             frag_index=index)
+                for index in range(self.policy.ec_ndata)]
+
+            def get_response(req):
+                return responses.pop(0) if responses else StubResponse(404)
+
+            with self.subTest(status=status):
+                req = swob.Request.blank('/v1/a/c/o', headers=request_headers)
+                with capture_http_requests(get_response) as log:
+                    resp = req.get_response(self.app)
+
+                self.assertEqual(resp.status_int, status)
+                # TODO: This is already a complete identified response bucket;
+                # it should probably stop at ec_ndata like a 416 does below.
+                self.assertEqual(len(log), 2 * self.replicas())
+
+    def test_GET_complete_range_decision_stops_at_ndata(self):
+        decision_headers = {
+            'Content-Length': '0',
+            'Etag': 'decision-etag',
+            'X-Backend-Data-Timestamp': '1',
+            'X-Backend-Durable-Timestamp': '1',
+            'X-Object-Sysmeta-Ec-Etag': 'decision-etag',
+            'X-Object-Sysmeta-Ec-Content-Length': '100',
+        }
+        responses = [
+            StubResponse(416, headers=decision_headers, frag_index=index)
+            for index in range(self.policy.ec_ndata)]
+
+        def get_response(req):
+            return responses.pop(0) if responses else StubResponse(404)
+
+        req = swob.Request.blank('/v1/a/c/o', headers={
+            'Range': 'bytes=100000-'})
+        with capture_http_requests(get_response) as log:
+            resp = req.get_response(self.app)
+
+        self.assertEqual(resp.status_int, 416)
+        self.assertEqual(len(log), self.policy.ec_ndata)
+
+    def test_alternate_retries_node_for_another_missing_index_after_404(self):
+        node = {'id': 'alternate-fragment'}
+        durable_getter = mock.MagicMock(
+            last_status=200,
+            last_headers={
+                'X-Backend-Data-Timestamp': '1',
+                'X-Backend-Durable-Timestamp': '1',
+                'X-Backend-Fragments': json.dumps({'1': [1, 2]}),
+                'X-Object-Sysmeta-Ec-Content-Length': '100',
+                'X-Object-Sysmeta-Ec-Etag': 'durable-etag',
+                'X-Object-Sysmeta-Ec-Frag-Index': '0',
+            },
+            source=mock.MagicMock(node=node))
+        not_found_getter = mock.MagicMock(
+            last_status=404,
+            last_headers={},
+            source=mock.MagicMock(node=node))
+        collection = obj.ECGetResponseCollection(self.policy)
+        collection.node_iter_count = self.policy.ec_ndata
+
+        collection.add_response(durable_getter, None)
+
+        self.assertEqual(node, collection.provide_alternate_node())
+        collection.add_response(not_found_getter, None)
+        # TODO: provide_alternate_node() is too loose with this 404 evidence:
+        # it treats the node's other advertised fragment as a new alternate.
+        self.assertEqual(node, collection.provide_alternate_node())
 
     def test_GET_with_multirange(self):
         self.app.object_chunk_size = 256
@@ -5861,18 +6028,18 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
         self.assertIn("Exception fetching fragments for '/a/c/o'",
                       log_lines[-1])
 
-    def test_GET_with_success_and_507_will_503(self):
-        responses = [  # only 9 good nodes
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-        ]
+    def test_GET_with_incomplete_fragments_and_507_returns_503(self):
+        timestamp = self.ts()
+        headers = {
+            'X-Backend-Data-Timestamp': timestamp.internal,
+            'X-Backend-Durable-Timestamp': timestamp.internal,
+            'X-Object-Sysmeta-Ec-Etag': 'object-etag',
+            'X-Object-Sysmeta-Ec-Content-Length': '100',
+        }
+        responses = [  # only one fragment short of ec_ndata
+            StubResponse(200, headers=headers,
+                         frag_index=self.policy.get_backend_index(index))
+            for index in range(self.policy.ec_ndata - 1)]
 
         def get_response(req):
             # bad disk on all other nodes
@@ -5885,18 +6052,22 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
         self.assertEqual(resp.status_int, 503)
         self.assertEqual(len(log), 2 * self.replicas())
 
-    def test_GET_with_success_and_404_will_404(self):
-        responses = [  # only 9 good nodes
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-            StubResponse(200),
-        ]
+    def test_GET_with_incomplete_fragments_and_404_returns_503(self):
+        # The backend 200s identify nine distinct fragments for a committed
+        # object. The remaining 404s cannot turn that known object into a
+        # not-found response; the client gets 503 because reconstruction is
+        # one fragment short.
+        timestamp = self.ts()
+        headers = {
+            'X-Backend-Data-Timestamp': timestamp.internal,
+            'X-Backend-Durable-Timestamp': timestamp.internal,
+            'X-Object-Sysmeta-Ec-Etag': 'object-etag',
+            'X-Object-Sysmeta-Ec-Content-Length': '100',
+        }
+        responses = [  # only one fragment short of ec_ndata
+            StubResponse(200, headers=headers,
+                         frag_index=self.policy.get_backend_index(index))
+            for index in range(self.policy.ec_ndata - 1)]
 
         def get_response(req):
             # no frags on other nodes
@@ -5906,7 +6077,7 @@ class TestECObjController(ECObjectControllerMixin, BaseUnitTestCase):
         with capture_http_requests(get_response) as log:
             resp = req.get_response(self.app)
 
-        self.assertEqual(resp.status_int, 404)
+        self.assertEqual(resp.status_int, 503)
         self.assertEqual(len(log), 2 * self.replicas())
 
     def test_ranged_get(self):
