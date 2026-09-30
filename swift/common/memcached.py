@@ -53,7 +53,7 @@ import time as tm
 from bisect import bisect
 
 from swift.common.concurrency import socket, ssl, Pool, Timeout, \
-    pool_get_with_timeout, USE_EVENTLET
+    pool_get_with_timeout, socket_deadline
 from configparser import ConfigParser, NoSectionError, NoOptionError
 from swift.common import utils
 from swift.common.exceptions import MemcacheConnectionError, \
@@ -145,8 +145,7 @@ class MemcacheConnPool(Pool):
                 sock.connect(sockaddr)
             if self._tls_context:
                 # Under eventlet, pool_timeout bounds the handshake
-                with Timeout(None if USE_EVENTLET else self._connect_timeout,
-                             socket=sock):
+                with socket_deadline(sock, self._connect_timeout):
                     sock = self._tls_context.wrap_socket(
                         sock, server_hostname=self.host)
         except (Exception, Timeout):
@@ -155,13 +154,12 @@ class MemcacheConnPool(Pool):
         return (sock.makefile('rwb'), sock)
 
     def get(self, pool_timeout=None):
-        if USE_EVENTLET:
-            # One timer bounds the slot acquire and create(), as on master
-            with MemcachePoolTimeout(pool_timeout):
-                return self._get_or_create(super(MemcacheConnPool, self).get())
-        # Only the slot acquire is bounded. create() has its own timeout
-        return self._get_or_create(pool_get_with_timeout(
-            super(MemcacheConnPool, self), pool_timeout, MemcachePoolTimeout))
+        # Under eventlet one timer bounds the slot acquire and create(), as on
+        # master. In thread mode only the slot acquire is bounded, because
+        # create() has its own timeout.
+        return pool_get_with_timeout(
+            super(MemcacheConnPool, self), pool_timeout, MemcachePoolTimeout,
+            self._get_or_create)
 
     def _get_or_create(self, item):
         fp, sock = item

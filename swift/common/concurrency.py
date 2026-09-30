@@ -1305,20 +1305,33 @@ def preferred_watchdog():
     return WatchdogNoOp
 
 
-def pool_get_with_timeout(base_pool, pool_timeout, timeout_exc):
+@contextmanager
+def socket_deadline(sock, timeout):
+    # Bound a blocking socket operation at the socket layer. Without eventlet
+    # no timer can interrupt a native thread, so the socket must enforce the
+    # bound. Under eventlet the caller's own timer applies, so add nothing.
+    with Timeout(None if USE_EVENTLET else timeout, socket=sock):
+        yield
+
+
+def pool_get_with_timeout(base_pool, pool_timeout, timeout_exc, on_item=None):
     # Acquire an item from base_pool, raising timeout_exc after pool_timeout in
     # both modes. Under eventlet the exc Timeout interrupts the blocked get();
     # without eventlet the timeout is passed into the blocking get and the
     # resulting Timeout is mapped to timeout_exc. get() also runs create(),
     # so a Timeout from creating an item is mapped too, not just one from
-    # waiting on the pool.
+    # waiting on the pool. on_item, when given, processes the item that get()
+    # returns. Under eventlet it runs inside the timer, because there one
+    # timer bounds the whole acquire.
     if USE_EVENTLET:
         with timeout_exc(pool_timeout):
-            return base_pool.get()
+            item = base_pool.get()
+            return item if on_item is None else on_item(item)
     try:
-        return base_pool.get(timeout=pool_timeout)
+        item = base_pool.get(timeout=pool_timeout)
     except Timeout:
         raise timeout_exc(pool_timeout)
+    return item if on_item is None else on_item(item)
 
 
 def run_wsgi_server(conf_path, app_section, eventlet_runner, *args, **kwargs):
