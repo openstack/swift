@@ -49,7 +49,7 @@ if USE_EVENTLET:
     from eventlet import wsgi
 else:
     import_gunicorn_or_skip()
-    import swift.common.wsgi_gunicorn as wsgi
+    from test import gunicorn_server as wsgi
 from swift.common.middleware.memcache import MemcacheMiddleware
 from swift.common.storage_policy import parse_storage_policies, PolicyError
 from swift.common.utils import set_swift_dir, md5

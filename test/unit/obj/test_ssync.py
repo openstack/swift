@@ -26,7 +26,7 @@ if USE_EVENTLET:
     from eventlet import wsgi
 else:
     import_gunicorn_or_skip()
-    import swift.common.wsgi_gunicorn as wsgi
+    from test import gunicorn_server as wsgi
 
 from swift.common.exceptions import DiskFileNotExist, DiskFileError, \
     DiskFileDeleted, DiskFileExpired
@@ -97,7 +97,7 @@ class TestBaseSsync(BaseTest):
             # gunicorn ignores custom_pool, so rx_server_pool is never used.
             # The receiver logs during connection cleanup after the sender
             # returns, so wait for the in-flight connection to drain first.
-            entry = wsgi._test_workers.get(self.rx_sock.fileno())
+            entry = wsgi.test_workers.get(self.rx_sock.fileno())
             if entry is None:
                 return
             worker = entry[0]

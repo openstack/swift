@@ -42,7 +42,7 @@ if USE_EVENTLET:
 else:
     # gunicorn provides the in-process WSGI server in threading mode.
     import_gunicorn_or_skip()
-    import swift.common.wsgi_gunicorn as wsgi
+    from test import gunicorn_server as wsgi
 
 from swift import __version__ as swift_version
 from swift.common.http import is_success

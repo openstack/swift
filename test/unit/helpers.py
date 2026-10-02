@@ -44,7 +44,7 @@ else:
     # gunicorn provides the WSGI server in threading mode; its drop-in
     # server() ignores the eventlet-only protocol/capitalize kwargs below.
     import_gunicorn_or_skip()
-    import swift.common.wsgi_gunicorn as wsgi
+    from test import gunicorn_server as wsgi
     SwiftHttpProtocol = None
 from swift.container import server as container_server
 from swift.obj import server as object_server

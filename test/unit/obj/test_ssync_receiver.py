@@ -28,7 +28,7 @@ if USE_EVENTLET:
 else:
     # gunicorn provides the WSGI server (wsgi.server) in threading mode.
     import_gunicorn_or_skip()
-    import swift.common.wsgi_gunicorn as wsgi
+    from test import gunicorn_server as wsgi
     from swift.common.concurrency import ChunkReadError as _ChunkReadError
 
     class WsgiInput(object):
