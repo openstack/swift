@@ -1201,6 +1201,17 @@ class TestHandleRequestClientTimeout(unittest.TestCase):
         self.assertEqual([], self.worker.swift_logger.get_lines_for_level(
             'error'))
 
+    def test_request_read_timeout_warning_reaches_the_app_logger(self):
+        del self.worker.swift_logger          # as in a real worker
+        self.worker.app = MagicMock()
+        self.worker.app.swift_logger = debug_logger()
+        resp = MagicMock()
+        self._handle(self._parser(socket.timeout('timed out')), resp)
+        self.assertEqual(
+            ['Client did not send a complete request within 60s: '
+             "('1.2.3.4', 5678)"],
+            self.worker.app.swift_logger.get_lines_for_level('warning'))
+
     def test_request_read_etimedout_is_not_a_slow_client(self):
         resp = MagicMock()
         result = self._handle(

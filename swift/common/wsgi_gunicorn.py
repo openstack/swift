@@ -752,9 +752,9 @@ def patch_gunicorn():
             gunicorn.util.write_error(client, 400, "Bad Request", str(exc))
             return
         if isinstance(exc, RequestReadTimeout):
-            logger = getattr(self, 'swift_logger', None) or self.log
-            logger.warning('Client did not send a complete request within '
-                           '%gs: %s', _CLIENT_TIMEOUT, addr)
+            _worker_logger(self).warning(
+                'Client did not send a complete request within %gs: %s',
+                _CLIENT_TIMEOUT, addr)
             return
         return orig_handle_error(self, req, client, addr, exc)
 
