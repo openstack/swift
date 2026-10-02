@@ -662,6 +662,9 @@ class TestGlobalSetupObjectReconstructor(unittest.TestCase):
                 ((j['partition'], j['frag_index']), j) for j in expected_jobs)
             unexpected_jobs = []
             for job in jobs:
+                # every job carries the generation of the current pass
+                self.assertEqual(self.reconstructor.generation,
+                                 job.pop('generation'))
                 job_key = (job['partition'], job['frag_index'])
                 if job_key in expected_by_part_frag_index:
                     self.assertEqual(job, expected_by_part_frag_index[job_key])
@@ -4712,6 +4715,144 @@ class TestObjectReconstructor(BaseTestObjectReconstructor):
                 for c in ssync_calls).items()),
             [((sync_to[0]['ip'], sync_to[0]['port'], sync_to[0]['device'],
                ('123', 'abc'), True), 1)])
+
+    def _make_handoff_job(self):
+        frag_index = random.randint(
+            0, self.policy.ec_n_unique_fragments - 1)
+        sync_to = [random.choice([n for n in self.policy.object_ring.devs
+                                  if n != self.local_dev])]
+        sync_to[0]['index'] = frag_index
+        stub_hashes = {
+            '123': {frag_index: 'hash', None: 'hash'},
+            'abc': {frag_index: 'hash', None: 'hash'},
+        }
+        partition = 0
+        part_path = os.path.join(self.devices, self.local_dev['device'],
+                                 diskfile.get_data_dir(self.policy),
+                                 str(partition))
+        os.makedirs(part_path)
+        return {
+            'job_type': object_reconstructor.REVERT,
+            'frag_index': frag_index,
+            'suffixes': stub_hashes.keys(),
+            'sync_to': sync_to,
+            'partition': partition,
+            'path': part_path,
+            'hashes': stub_hashes,
+            'policy': self.policy,
+            'local_dev': self.local_dev,
+            'device': self.local_dev['device'],
+            'generation': self.reconstructor.generation,
+        }
+
+    def test_delete_partition_for_pass_skips_stale_generation(self):
+        part_path = os.path.join(self.devices, self.local_dev['device'],
+                                 diskfile.get_data_dir(self.policy), '0')
+        os.makedirs(part_path)
+
+        # a delete queued by an earlier pass leaves the directory alone
+        self.reconstructor._delete_partition_for_pass(
+            part_path, self.reconstructor.generation - 1)
+        self.assertTrue(os.path.exists(part_path))
+
+        # the same delete from the current pass removes it
+        self.reconstructor._delete_partition_for_pass(
+            part_path, self.reconstructor.generation)
+        self.assertFalse(os.path.exists(part_path))
+
+    def test_process_job_skips_stale_generation(self):
+        job = self._make_handoff_job()
+        self.assertEqual(0, self.reconstructor.reconstruction_count)
+        self.assertEqual(0, self.reconstructor.handoffs_remaining)
+
+        # a job from an earlier pass does no work and touches no stats
+        job['generation'] = self.reconstructor.generation - 1
+        ssync_calls = []
+        with mock_ssync_sender(ssync_calls):
+            self.reconstructor.process_job(job)
+        self.assertEqual([], ssync_calls)
+        self.assertEqual(0, self.reconstructor.reconstruction_count)
+        self.assertEqual(0, self.reconstructor.handoffs_remaining)
+        self.assertEqual([], self.reconstructor.partition_times)
+
+        # the same job from the current pass runs
+        job['generation'] = self.reconstructor.generation
+        with mock_ssync_sender(ssync_calls):
+            self.reconstructor.process_job(job)
+        self.assertEqual(1, len(ssync_calls))
+        self.assertEqual(1, self.reconstructor.reconstruction_count)
+        self.assertEqual(0, self.reconstructor.handoffs_remaining)
+        self.assertEqual(1, len(self.reconstructor.partition_times))
+
+    def test_process_job_stale_after_ssync_returns(self):
+        # a worker blocked in ssync resumes after a new pass started
+        job = self._make_handoff_job()
+
+        def new_pass_started(node, job, suffixes):
+            self.reconstructor._reset_stats()
+            return False, {}
+
+        ssync_calls = []
+        with mock_ssync_sender(ssync_calls, new_pass_started), \
+                mock.patch.object(self.reconstructor,
+                                  'delete_reverted_objs') as mock_delete:
+            self.reconstructor.process_job(job)
+        self.assertEqual(1, len(ssync_calls))
+        self.assertFalse(mock_delete.called)
+        # the failed ssync must not count against the new pass
+        self.assertEqual(0, self.reconstructor.handoffs_remaining)
+        self.assertEqual(0, self.reconstructor.reconstruction_count)
+        self.assertEqual([], self.reconstructor.partition_times)
+
+    def test_process_job_stale_after_delete_reverted_objs(self):
+        # a revert limited by max_objects finishes its deletes after a new
+        # pass started
+        job = self._make_handoff_job()
+
+        def new_pass_started(job, reverted_objs):
+            self.reconstructor._reset_stats()
+
+        ssync_calls = []
+
+        def limited_sender(daemon, node, job, suffixes, **kwargs):
+            sender = FakeSsyncSender(daemon, node, job, suffixes,
+                                     ssync_calls, **kwargs)
+            sender.limited_by_max_objects = True
+            return sender
+
+        with mock.patch('swift.obj.reconstructor.ssync_sender',
+                        limited_sender), \
+                mock.patch.object(self.reconstructor, 'delete_reverted_objs',
+                                  side_effect=new_pass_started) as mock_delete:
+            self.reconstructor.process_job(job)
+        self.assertEqual(len(job['sync_to']), len(ssync_calls))
+        self.assertEqual(1, mock_delete.call_count)
+        # the limited revert must not count against the new pass
+        self.assertEqual(0, self.reconstructor.handoffs_remaining)
+
+    def test_process_job_sync_stale_after_suffix_hashes(self):
+        # a SYNC worker blocked in the local hash recalculation resumes
+        # after a new pass started
+        job = self._make_handoff_job()
+        job['job_type'] = object_reconstructor.SYNC
+
+        def new_pass_started(*args, **kwargs):
+            self.reconstructor._reset_stats()
+            return 0, job['hashes']
+
+        ssync_calls = []
+        with mock_ssync_sender(ssync_calls), \
+                mock.patch('swift.obj.diskfile.ECDiskFileManager._get_hashes',
+                           side_effect=new_pass_started) as mock_hashes, \
+                mocked_http_conn(200, body=pickle.dumps({})):
+            self.reconstructor.process_job(job)
+        self.assertEqual(1, mock_hashes.call_count)
+        # the stale worker starts no ssync and adds nothing to the new pass
+        self.assertEqual([], ssync_calls)
+        self.assertEqual(0, self.reconstructor.suffix_count)
+        self.assertEqual(0, self.reconstructor.suffix_sync)
+        self.assertEqual(0, self.reconstructor.reconstruction_count)
+        self.assertEqual([], self.reconstructor.partition_times)
 
     def test_process_job_will_not_revert_to_handoff(self):
         frag_index = random.randint(

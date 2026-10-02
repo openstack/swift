@@ -183,6 +183,8 @@ class ObjectReconstructor(Daemon):
         self.ring_check_interval = float(conf.get('ring_check_interval', 15))
         self.next_check = time.time() + self.ring_check_interval
         self.partition_times = []
+        # Pass counter. A job from an old pass must not update the stats.
+        self.generation = 0
         self.interval = float(conf.get('interval') or
                               conf.get('run_pause') or 30)
         if 'run_pause' in conf:
@@ -980,8 +982,6 @@ class ObjectReconstructor(Daemon):
                                          job['frag_index'],
                                          remote_suffixes,
                                          node['backend_index'])
-
-        self.suffix_count += len(suffixes)
         return suffixes, node
 
     def delete_reverted_objs(self, job, objects):
@@ -1058,13 +1058,35 @@ class ObjectReconstructor(Daemon):
 
         :param job: the job dict, with the keys defined in ``_get_job_info``
         """
+        if self._job_is_stale(job):
+            return
         begin = time.time()
         if job['job_type'] == REVERT:
             self._revert(job, begin)
         else:
             self._sync(job, begin)
+        if self._job_is_stale(job):
+            return
         self.partition_times.append(time.time() - begin)
         self.reconstruction_count += 1
+
+    def _generation_is_stale(self, generation):
+        """
+        Return True if ``generation`` belongs to an earlier pass.
+
+        Without eventlet, ``reset_pool`` cannot kill a blocked worker thread.
+        The thread can resume in a later pass with its old work. Stale work
+        must not start new work and must not update the stats of the current
+        pass. Eventlet kills the greenthread, so the check is False there.
+        """
+        return generation != self.generation
+
+    def _job_is_stale(self, job):
+        """
+        Return True if the job was built for an earlier pass.
+        """
+        return self._generation_is_stale(
+            job.get('generation', self.generation))
 
     def _sync(self, job, begin):
         """
@@ -1073,11 +1095,16 @@ class ObjectReconstructor(Daemon):
         self.logger.increment(
             'partition.update.count.%s' % (job['local_dev']['device'],))
         for node in job['sync_to']:
+            if self._job_is_stale(job):
+                return
             try:
                 suffixes, node = self._get_suffixes_to_sync(job, node)
             except SuffixSyncError:
                 continue
 
+            if self._job_is_stale(job):
+                return
+            self.suffix_count += len(suffixes)
             if not suffixes:
                 continue
 
@@ -1088,6 +1115,8 @@ class ObjectReconstructor(Daemon):
             success, _ = ssync_sender(
                 self, node, job, suffixes, include_non_durable=False,
                 max_objects=0)()
+            if self._job_is_stale(job):
+                return
             # update stats for this attempt
             self.suffix_sync += len(suffixes)
             self.logger.update_stats('suffix.syncs', len(suffixes))
@@ -1112,6 +1141,8 @@ class ObjectReconstructor(Daemon):
                                        timeout=0.2):
                 limited_by_max_objects = False
                 for node in job['sync_to']:
+                    if self._job_is_stale(job):
+                        return
                     node['backend_index'] = job['policy'].get_backend_index(
                         node['index'])
                     sender = ssync_sender(
@@ -1123,8 +1154,12 @@ class ObjectReconstructor(Daemon):
                     if success:
                         syncd_with += 1
                         reverted_objs.update(in_sync_objs)
+                if self._job_is_stale(job):
+                    return
                 if syncd_with >= len(job['sync_to']):
                     self.delete_reverted_objs(job, reverted_objs)
+                    if self._job_is_stale(job):
+                        return
                 if syncd_with < len(job['sync_to']) or limited_by_max_objects:
                     self.handoffs_remaining += 1
         except PartitionLockTimeout:
@@ -1132,6 +1167,8 @@ class ObjectReconstructor(Daemon):
                              "on device %s policy %d",
                              job['partition'], job['device'], job['policy'])
             self.logger.increment('partition.lock-failure.count')
+            if self._job_is_stale(job):
+                return
             self.handoffs_remaining += 1
         self.logger.timing_since('partition.delete.timing', begin)
 
@@ -1210,6 +1247,8 @@ class ObjectReconstructor(Daemon):
                 # provide a hint to revert jobs that the node is a primary for
                 # one of the frag indexes
                 'primary_frag_index': primary_frag_index,
+                # the pass that built this job, see _job_is_stale
+                'generation': self.generation,
             }
 
         # aggregate jobs for all the fragment index in this part
@@ -1430,6 +1469,7 @@ class ObjectReconstructor(Daemon):
         return jobs
 
     def _reset_stats(self):
+        self.generation += 1
         self.start = time.time()
         self.job_count = 0
         self.part_count = 0
@@ -1441,6 +1481,21 @@ class ObjectReconstructor(Daemon):
         self.reconstruction_part_count = 0
         self.last_reconstruction_count = -1
         self.handoffs_remaining = 0
+
+    def _delete_partition_for_pass(self, path, generation):
+        """
+        Delete a partition directory for the pass that queued the work.
+
+        Skip the delete when the pass that queued it has ended. A
+        rebalance can make the partition local again, and the delete
+        would then remove new fragments.
+
+        :param path: the partition directory
+        :param generation: the pass that queued the delete
+        """
+        if self._generation_is_stale(generation):
+            return
+        self.delete_partition(path)
 
     def delete_partition(self, path):
         def kill_it(path):
@@ -1488,8 +1543,9 @@ class ObjectReconstructor(Daemon):
                     # job list would have *at least* one revert job.
                     # Therefore we know this part a) doesn't belong on
                     # this node and b) doesn't have any suffixes in it.
-                    self.run_pool.spawn(self.delete_partition,
-                                        part_info['part_path'])
+                    self.run_pool.spawn(self._delete_partition_for_pass,
+                                        part_info['part_path'],
+                                        self.generation)
                 for job in jobs:
                     self.run_pool.spawn(self.process_job, job)
             pool_waitall(self.run_pool, self.lockup_timeout)
