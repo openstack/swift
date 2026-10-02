@@ -33,7 +33,8 @@ class TestExceptions(unittest.TestCase):
         # Out-of-tree code imports this class. Keep it a Timeout subclass.
         self.assertTrue(issubclass(exceptions.ConnectionTimeout,
                                    exceptions.Timeout))
-        self.assertEqual(str(exceptions.ConnectionTimeout(9)), '9 seconds')
+        with exceptions.ConnectionTimeout(9) as exc:
+            self.assertEqual(str(exc), '9 seconds')
 
     def test_client_exception(self):
         strerror = 'test: HTTP://random:888/randompath?foo=1 666 reason: ' \
