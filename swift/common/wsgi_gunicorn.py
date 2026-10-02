@@ -502,7 +502,7 @@ def patch_gunicorn():
         if not enabled and (not self.alive or self.ppid != os.getppid()):
             for listener in self.sockets:
                 listener.close()  # idempotent, run() closes them again
-            # Like eventlet, close the idle new connections now
+            # Close the idle new connections. The drain waits for each.
             for conn in self.pending_conns:
                 conn.timeout = 0
             self.murder_pending()
