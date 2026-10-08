@@ -221,6 +221,11 @@ def patch_gunicorn():
     gunicorn.util.unquote_to_wsgi_str = \
         lambda s: unquote(s, encoding='latin-1')
 
+    # Keep the process title. gunicorn sets it to "gunicorn: master [...]"
+    # when the optional setproctitle package is installed, and swift-init
+    # and swift-reload identify a Swift server by /proc/<pid>/cmdline.
+    gunicorn.util._setproctitle = lambda title: None
+
     # Relax gunicorn's strict RFC 9110 token validation to match eventlet:
     # S3 clients put bytes like \x80-\xff in metadata header names, which
     # eventlet passed through and Swift's S3 layer expects to see.

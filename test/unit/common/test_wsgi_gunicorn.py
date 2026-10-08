@@ -184,6 +184,27 @@ class TestNoContentKeepsContentLength(unittest.TestCase):
         self.assertIn(('Content-Length', '42'), resp.headers)
 
 
+@unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
+class TestProcTitleIsKept(unittest.TestCase):
+    # gunicorn rewrites the process title when setproctitle is installed.
+    # swift-init and swift-reload read /proc/<pid>/cmdline to identify a
+    # Swift server, so patch_gunicorn makes the rewrite a no-op.
+
+    def test_setproctitle_is_not_called(self):
+        import gunicorn.util
+        wsgi_gunicorn.patch_gunicorn()
+        # Without the optional package gunicorn's own _setproctitle is
+        # already a no-op, so assert the patch replaced it. The spy below
+        # would record nothing either way.
+        self.assertEqual('swift.common.wsgi_gunicorn',
+                         gunicorn.util._setproctitle.__module__)
+        titles = []
+        with mock.patch.object(gunicorn.util, 'setproctitle',
+                               titles.append, create=True):
+            gunicorn.util._setproctitle('master [swift]')
+        self.assertEqual([], titles)
+
+
 class FakeInput:
     """Stand-in for the wsgi.input wrappers in swift.common.wsgi_gunicorn."""
 
