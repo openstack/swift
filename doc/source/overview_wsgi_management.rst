@@ -87,25 +87,21 @@ is as follows:
    ``swift.conf`` changes take effect. The master does *not* re-exec, so
    changed Python code (a Swift upgrade, edited middleware) is **not** picked
    up by a reload in this mode -- perform a full restart to apply code
-   changes. The signals also differ: a seamless reload is ``SIGHUP`` (gunicorn
-   reads ``SIGUSR1`` as "reopen logs"). ``swift-init`` and ``swift-reload``
-   read each target server's mode from its environment (``USE_EVENTLET``,
-   pinned on spawn) and choose the reload strategy and signal accordingly,
-   so mixed-mode clusters (e.g. during a migration) can be managed with
-   either CLI. A server without the pin -- one started before this Swift,
-   the expected first-upgrade state -- is treated as legacy eventlet, so
-   its graceful reload semantics are preserved. Only when a target's mode
-   is genuinely unknown (its environment is unreadable, or its processes
-   disagree) do the CLIs fall back defensively, with a warning: seamless
-   reloads still use eventlet's ``USR1`` (harmless on gunicorn), while
-   graceful stops use ``SIGTERM``, which stops either mode but skips
-   eventlet's graceful drain. Under gunicorn a graceful stop follows the
-   eventlet model. The arbiter closes its listeners, sends ``SIGTERM`` to
-   the workers and exits at once. The orphaned workers close their
-   listeners, finish their open requests and exit. ``swift-orphans`` finds
-   them. ``graceful_shutdown_timeout`` in ``[DEFAULT]`` bounds that drain.
-   It is unbounded by default. ``swift-init stop`` and ``restart`` send
-   ``SIGINT`` instead, and the arbiter stops its workers within five seconds.
+   changes. The signals are the same in both modes: ``SIGUSR1`` reloads
+   seamlessly, ``SIGHUP`` stops gracefully and ``SIGTERM`` stops without a
+   drain.
+   Swift gives gunicorn these meanings, in place of gunicorn's own, so
+   ``swift-init`` and ``swift-reload`` need not know which mode a server
+   runs. Mixed-mode clusters, for example during a migration, can
+   therefore be managed with either CLI.
+
+   Under gunicorn a graceful stop follows the eventlet model. The arbiter
+   closes its listeners, sends ``SIGTERM`` to the workers and exits at
+   once. The orphaned workers close their listeners, finish their open
+   requests and exit. ``swift-orphans`` finds them.
+   ``graceful_shutdown_timeout`` in ``[DEFAULT]`` bounds that drain. It is
+   unbounded by default. ``swift-init stop`` and ``restart`` send
+   ``SIGTERM``, and the arbiter stops its workers within five seconds.
 
 ``swift-reload``
 ----------------
@@ -116,7 +112,6 @@ to help validate the reload process. Given a PID, it will
 1. Validate that the PID seems to belong to a Swift WSGI server manager
    process,
 2. Check that the config file used by that PID is currently valid,
-3. Send the seamless-reload signal for the target's mode (``USR1`` for
-   eventlet, ``HUP`` for gunicorn) to initiate a reload, and
+3. Send the seamless-reload signal (``USR1``) to initiate a reload, and
 4. Wait for the new workers to come up (indicating the reload is complete)
    before exiting.

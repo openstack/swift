@@ -460,9 +460,10 @@ class TestServersPerPortPortsMemo(unittest.TestCase):
 @unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
 class TestCheckBindsBindable(unittest.TestCase):
     # --test-config must catch an unbindable bind (a bind_ip not on this host,
-    # or a changed bind_port another process owns) -- else SIGHUP drops the
-    # working listener then fails to rebind, killing the service. EADDRINUSE is
-    # tolerated ONLY for the reload target's own (unchanged) listener.
+    # or a changed bind_port another process owns) -- else a reload drops
+    # the working listener then fails to rebind, killing the service.
+    # EADDRINUSE is tolerated ONLY for the reload target's own
+    # (unchanged) listener.
     def test_eaddrnotavail_propagates(self):
         err = OSError(errno.EADDRNOTAVAIL, 'Cannot assign requested address')
         with mock.patch.object(wsgi_gunicorn, '_check_can_bind',
@@ -896,9 +897,12 @@ class TestAcceptOnAShutDownListener(unittest.TestCase):
 
 @unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
 class TestArbiterGracefulStop(unittest.TestCase):
-    """SIGTERM makes the arbiter close its listeners, signal the workers
-    and exit at once. It does not wait for the drain and does not SIGKILL,
-    so swift-init returns before manager.KILL_WAIT.
+    """The arbiter follows eventlet's signal meanings.
+
+    SIGHUP closes the listeners, signals the workers and exits at once. It
+    does not wait for the drain and does not SIGKILL, so swift-init returns
+    before manager.KILL_WAIT. SIGUSR1 reloads and SIGTERM stops without a
+    drain.
     """
 
     def _arbiter(self):
@@ -972,6 +976,58 @@ class TestArbiterGracefulStop(unittest.TestCase):
                                'stop') as stock_stop:
             arbiter.stop(graceful=False)
         stock_stop.assert_called_once_with(False)
+
+    def test_sigusr1_reloads(self):
+        # gunicorn reads USR1 as "reopen logs"; eventlet reloads on it
+        arbiter = self._arbiter()
+        with mock.patch.object(wsgi_gunicorn._SwiftArbiter,
+                               'reload') as reload_:
+            arbiter.handle_usr1()
+        reload_.assert_called_once_with()
+
+    def test_sighup_stops_gracefully(self):
+        # gunicorn reloads on HUP; eventlet drains and exits
+        arbiter = self._arbiter()
+        with mock.patch.object(wsgi_gunicorn._SwiftArbiter,
+                               'reload') as reload_:
+            # run() catches StopIteration and calls halt() -> stop()
+            self.assertRaises(StopIteration, arbiter.handle_hup)
+        self.assertFalse(reload_.called)
+
+    def test_sigterm_stops_without_a_drain(self):
+        # gunicorn drains on TERM; the eventlet manager kills its group
+        arbiter = self._arbiter()
+        with mock.patch.object(wsgi_gunicorn._SwiftArbiter,
+                               'stop') as stop:
+            self.assertRaises(StopIteration, arbiter.handle_term)
+        stop.assert_called_once_with(False)
+
+
+@unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
+class TestWorkerSignals(unittest.TestCase):
+    # A gunicorn worker leaves SIGHUP at SIG_DFL, which kills it outright,
+    # and reads SIGUSR1 as "reopen logs". An eventlet worker drains on both.
+
+    def test_hup_and_usr1_drain_the_worker(self):
+        from gunicorn.workers.gthread import ThreadWorker
+        wsgi_gunicorn.patch_gunicorn()
+        worker = ThreadWorker.__new__(ThreadWorker)
+        worker.PIPE = [0, 1]          # init_signals() reads PIPE[1]
+        installed = {}
+
+        def note(signum, handler):
+            installed[signum] = handler
+
+        with mock.patch('signal.signal', side_effect=note), \
+                mock.patch('signal.siginterrupt') as siginterrupt, \
+                mock.patch('signal.set_wakeup_fd'):
+            worker.init_signals()
+        for signum in (signal.SIGHUP, signal.SIGUSR1):
+            self.assertEqual(worker.handle_exit, installed[signum])
+        # gunicorn sets these; signal.signal() clears them again
+        for signum in (signal.SIGHUP, signal.SIGUSR1):
+            self.assertIn(mock.call(signum, False),
+                          siginterrupt.call_args_list)
 
 
 @unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
@@ -1377,7 +1433,7 @@ class TestSwiftGunicornApp(unittest.TestCase):
 
     def test_reload_refuses_a_bad_storage_policy(self):
         # reload_storage_policies() raises SystemExit, not an Exception;
-        # the arbiter must not exit on a SIGHUP with a bad swift.conf
+        # the arbiter must not exit on a reload with a bad swift.conf
         logger = MagicMock()
         report_failure = MagicMock()
         good_cfg = self._config()
@@ -1542,10 +1598,10 @@ class TestSupervisePerPort(unittest.TestCase):
         def get_ports():
             return ports[0]
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             if len(ports[0]) == 1:
                 ports[0] = [6200, 6201]        # a new port appears in the ring
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             else:
                 self.handlers[signal.SIGTERM](signal.SIGTERM, None)
             return ([], [], [])
@@ -1556,7 +1612,7 @@ class TestSupervisePerPort(unittest.TestCase):
                            side_effect=lambda: next(pid_iter)), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1566,11 +1622,11 @@ class TestSupervisePerPort(unittest.TestCase):
                 lambda port, fd: None, lambda: None, self.refusals.append)
 
         self.assertEqual([6200, 6201], self._started())
-        self.assertIn((100, signal.SIGHUP), self.killed)
+        self.assertIn((100, signal.SIGUSR1), self.killed)
 
     def test_ring_poll_starts_an_arbiter_for_a_new_ring_port(self):
         # a rebalance adds a local port: the supervisor picks it up on its
-        # ring_check_interval poll, with no SIGHUP
+        # ring_check_interval poll, with no reload signal
         ports = [[6200]]
         rounds = [0]
 
@@ -1643,10 +1699,10 @@ class TestSupervisePerPort(unittest.TestCase):
         def get_ports():
             return ports[0]
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             if len(ports[0]) == 2:
                 ports[0] = [6200]
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             else:
                 self.handlers[signal.SIGTERM](signal.SIGTERM, None)
             return ([], [], [])
@@ -1657,7 +1713,7 @@ class TestSupervisePerPort(unittest.TestCase):
                            side_effect=lambda: next(pid_iter)), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1668,7 +1724,7 @@ class TestSupervisePerPort(unittest.TestCase):
 
         # 6201's arbiter is told to go, 6200's is not restarted
         self.assertEqual([6200, 6201], self._started())
-        self.assertIn((101, signal.SIGTERM), self.killed)
+        self.assertIn((101, signal.SIGHUP), self.killed)
 
     def test_ready_pipes_never_block_the_loop(self):
         # a slow arbiter must not wedge the supervisor in os.read(); PEP 475
@@ -1699,12 +1755,12 @@ class TestSupervisePerPort(unittest.TestCase):
     def test_ready_is_reported_again_after_a_reload(self):
         rounds = []
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             rounds.append(1)
             if len(rounds) == 1:
                 pass                           # let startup readiness land
             elif len(rounds) == 2:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 3:
                 # the old generation reporting again must not count
                 self._child_reports_ready(generation=1)
@@ -1725,7 +1781,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 mock.patch('os.fork', side_effect=fork_and_report), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1745,10 +1801,10 @@ class TestSupervisePerPort(unittest.TestCase):
         def get_desired():
             return seq[min(state['i'], len(seq) - 1)]
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             if state['i'] == 0:
                 state['i'] = 1
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             else:
                 self.handlers[signal.SIGTERM](signal.SIGTERM, None)
             return ([], [], [])
@@ -1758,7 +1814,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 mock.patch('os.fork', side_effect=lambda: next(pid_iter)), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1773,8 +1829,8 @@ class TestSupervisePerPort(unittest.TestCase):
         self._reload_then_stop([(True, [6200, 6201]), (True, [])],
                                pids=[100, 101])
         self.assertEqual([6200, 6201], self._started())
-        self.assertIn((100, signal.SIGTERM), self.killed)
-        self.assertIn((101, signal.SIGTERM), self.killed)
+        self.assertIn((100, signal.SIGHUP), self.killed)
+        self.assertIn((101, signal.SIGHUP), self.killed)
 
     def test_reload_cannot_turn_servers_per_port_off(self):
         # changing topology needs a restart; keep serving what we have
@@ -1793,9 +1849,9 @@ class TestSupervisePerPort(unittest.TestCase):
                 return [6200]
             raise ValueError('bad servers_per_port')
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             if calls[0] == 1:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             else:
                 self.handlers[signal.SIGTERM](signal.SIGTERM, None)
             return ([], [], [])
@@ -1805,7 +1861,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 mock.patch('os.fork', side_effect=lambda: next(pid_iter)), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1817,30 +1873,24 @@ class TestSupervisePerPort(unittest.TestCase):
         self.assertEqual([6200], self._started())
         self.assertEqual(1, self.logger.exception.call_count)
 
-    def test_sigusr1_is_forwarded_as_itself(self):
-        # gunicorn's SIGUSR1 reopens logs; it must not become a full reload
-        reloads = [0]
-
-        def usr1_then_stop(r, w, x, timeout):
-            reloads[0] += 1
-            if reloads[0] == 1:
-                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
-            else:
-                self.handlers[signal.SIGTERM](signal.SIGTERM, None)
-            return ([], [], [])
-
+    def test_sighup_stops_the_arbiters(self):
+        # SIGHUP is the graceful stop in both modes; it must not reload
         ports_read = [0]
 
         def get_ports():
             ports_read[0] += 1
             return [6200]
 
+        def hup_now(r, w, x, timeout):
+            self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+            return ([], [], [])
+
         pid_iter = iter([100])
         with mock.patch('os.pipe', side_effect=self._pipe), \
                 mock.patch('os.fork', side_effect=lambda: next(pid_iter)), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=usr1_then_stop), \
+                mock.patch('select.select', side_effect=hup_now), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -1849,9 +1899,8 @@ class TestSupervisePerPort(unittest.TestCase):
                 lambda: (True, get_ports()), self.logger,
                 lambda port, fd: None, lambda: None, self.refusals.append)
 
-        self.assertIn((100, signal.SIGUSR1), self.killed)
-        self.assertNotIn((100, signal.SIGHUP), self.killed)
-        self.assertEqual(1, ports_read[0])      # no reconcile for SIGUSR1
+        self.assertEqual([(100, signal.SIGHUP)], self.killed)
+        self.assertEqual(1, ports_read[0])      # no reconcile for a stop
 
     def test_sigquit_stops_the_arbiters(self):
         # gunicorn's quick-shutdown signal: sent to what used to be the
@@ -1895,12 +1944,12 @@ class TestSupervisePerPort(unittest.TestCase):
                     lambda: (True, [6200, 6201]), self.logger,
                     lambda port, fd: None, lambda: None, self.refusals.append)
 
-        self.assertEqual([(100, signal.SIGTERM), (101, signal.SIGTERM)],
+        self.assertEqual([(100, signal.SIGHUP), (101, signal.SIGHUP)],
                          sorted(self.killed))
 
     def test_no_readiness_while_a_wanted_port_has_no_arbiter(self):
         # a fork that fails must not let the reload report success, and the
-        # missing arbiter must be retried without waiting for another SIGHUP
+        # missing arbiter must be retried without waiting for a reload
         forks = []
 
         def flaky_fork():
@@ -1966,19 +2015,20 @@ class TestSupervisePerPort(unittest.TestCase):
         self.assertEqual([True], self.ready)
 
     def test_rejected_topology_change_does_not_reload_the_arbiters(self):
-        # forwarding HUP first would let every child apply the new config
+        # forwarding the reload first would let every child apply the
+        # new config
         self._reload_then_stop([(True, [6200]), (False, [])], pids=[100])
-        self.assertNotIn((100, signal.SIGHUP), self.killed)
+        self.assertNotIn((100, signal.SIGUSR1), self.killed)
 
     def test_a_late_old_generation_report_is_not_readiness(self):
         rounds = []
 
-        def hup_then_stop(r, w, x, timeout):
+        def reload_then_stop(r, w, x, timeout):
             rounds.append(1)
             if len(rounds) == 1:
                 pass                          # startup readiness lands
             elif len(rounds) == 2:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 3:
                 # a worker still starting under the old config reports late
                 self._child_reports_ready(generation=1)
@@ -1997,7 +2047,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 mock.patch('os.fork', side_effect=fork_and_report), \
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
-                mock.patch('select.select', side_effect=hup_then_stop), \
+                mock.patch('select.select', side_effect=reload_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -2095,16 +2145,16 @@ class TestSupervisePerPort(unittest.TestCase):
                   if 'next try' in call[0][0]]
         self.assertEqual(60.0, max(delays))
 
-    def test_a_burst_of_hangups_is_one_reload(self):
-        # a child may see a single delivery for several HUPs, so arming for
-        # more generations than it will reach would hang the reload
+    def test_a_burst_of_reloads_is_one_reload(self):
+        # a child may see a single delivery for several USR1s, so arming
+        # for more generations than it will reach would hang the reload
         rounds = []
 
-        def hup_twice_then_stop(r, w, x, timeout):
+        def reload_twice_then_stop(r, w, x, timeout):
             rounds.append(1)
             if len(rounds) == 1:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             else:
                 self.handlers[signal.SIGTERM](signal.SIGTERM, None)
             return ([], [], [])
@@ -2116,7 +2166,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 mock.patch('os.waitpid', side_effect=ChildProcessError), \
                 mock.patch('os.kill', side_effect=self._record_kill), \
                 mock.patch('select.select',
-                           side_effect=hup_twice_then_stop), \
+                           side_effect=reload_twice_then_stop), \
                 mock.patch('signal.set_wakeup_fd', return_value=-1), \
                 mock.patch('signal.signal',
                            side_effect=lambda n, h: self.handlers.__setitem__(
@@ -2130,7 +2180,7 @@ class TestSupervisePerPort(unittest.TestCase):
                 lambda: None, self.refusals.append)
 
         self.assertEqual(
-            1, len([s for p, s in self.killed if s == signal.SIGHUP]))
+            1, len([s for p, s in self.killed if s == signal.SIGUSR1]))
         self.assertEqual(2, len(reloads))     # startup, then the one reload
 
     def test_a_refused_reload_is_reported_not_just_logged(self):
@@ -2177,14 +2227,14 @@ class TestSupervisePerPort(unittest.TestCase):
             if len(rounds) == 1:
                 pass                           # let startup readiness land
             elif len(rounds) == 2:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 3:
                 os.write(self.pipes[-1][2], wsgi_gunicorn._REPORT_REFUSED
                          + b'bad threads value\n')
                 os.write(self.pipes[-1][2], wsgi_gunicorn._REPORT_REFUSED
                          + b'bad threads value\n')   # a repeat is harmless
             elif len(rounds) == 4:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 5:
                 # a worker still on the old config reports the old generation
                 self._child_reports_ready(generation=1)
@@ -2233,18 +2283,18 @@ class TestSupervisePerPort(unittest.TestCase):
             if len(rounds) == 1:
                 pass                           # let startup readiness land
             elif len(rounds) == 2:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 3:
                 self._child_reports_ready(generation=2)   # reloaded workers
             elif len(rounds) == 4:
                 pass                           # the child is reaped now
             elif len(rounds) == 5:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 6:
                 os.write(self.pipes[-1][2], wsgi_gunicorn._REPORT_REFUSED
                          + b'bad threads value\n')
             elif len(rounds) == 7:
-                self.handlers[signal.SIGHUP](signal.SIGHUP, None)
+                self.handlers[signal.SIGUSR1](signal.SIGUSR1, None)
             elif len(rounds) == 8:
                 self._child_reports_ready(generation=2)   # reloaded workers
             else:
@@ -2617,8 +2667,8 @@ class TestReloadValidatesBeforeApplying(_BuildCfgHarness):
         self.assertNotEqual(first, report(build_cfg(6200, write_fd)))
 
     def test_reload_cannot_turn_servers_per_port_on(self):
-        # the documented migration is enable-then-SIGHUP; under gunicorn that
-        # would silently give one arbiter every listener
+        # the documented migration is enable-then-reload; under gunicorn
+        # that would silently give one arbiter every listener
         holder = [{'servers_per_port': '0'}]
         build_cfg = self._capture_build_cfg(holder)
         build_cfg()                       # the running topology still applies

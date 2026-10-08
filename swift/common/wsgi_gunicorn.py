@@ -844,6 +844,23 @@ def patch_gunicorn():
 
     ThreadWorker.handle_request = swift_handle_request
 
+    # Give the workers eventlet's signal meanings too, to match _SwiftArbiter.
+    # Worker.init_signals leaves SIGHUP at SIG_DFL, which kills the worker
+    # outright, and reads SIGUSR1 as "reopen logs". An eventlet worker drains
+    # on both.
+    orig_init_signals = ThreadWorker.init_signals
+
+    def swift_init_signals(self):
+        orig_init_signals(self)
+        signal.signal(signal.SIGHUP, self.handle_exit)
+        signal.signal(signal.SIGUSR1, self.handle_exit)
+        # signal.signal() clears SA_RESTART, so set it again as gunicorn
+        # does for TERM and USR1: do not break a running request
+        signal.siginterrupt(signal.SIGHUP, False)
+        signal.siginterrupt(signal.SIGUSR1, False)
+
+    ThreadWorker.init_signals = swift_init_signals
+
     # gunicorn's proxy_protocol="auto" (what True maps to) only *detects* a
     # PROXY preamble; a connection without one is served as ordinary HTTP.
     # eventlet's SwiftHttpProxiedProtocol instead *requires* it, making
@@ -909,7 +926,7 @@ class _SwiftArbiter(gunicorn.arbiter.Arbiter):
         # Arbiter.stop() waits cfg.graceful_timeout and then sends SIGKILL.
         # Follow the eventlet manager instead. Close the listeners, tell the
         # workers to drain, and exit. swift-init returns when this process
-        # exits. SIGINT and SIGQUIT keep gunicorn's quick stop.
+        # exits. SIGTERM, SIGINT and SIGQUIT keep gunicorn's quick stop.
         if not graceful:
             return super().stop(graceful)
         for listener in self.LISTENERS:
@@ -936,6 +953,24 @@ class _SwiftArbiter(gunicorn.arbiter.Arbiter):
         except ReloadRefused:
             pass                # the app logged it and told swift-reload
 
+    # The three handlers below give gunicorn eventlet's signal meanings, so
+    # swift-init and swift-reload need not know which mode a server runs.
+    # gunicorn's own are HUP = reload, USR1 = reopen logs, TERM = graceful.
+
+    def handle_usr1(self):
+        # Seamless reload. Swift logs to syslog, so gunicorn's log reopen is
+        # not needed, and reload() reopens the files anyway.
+        self.reload()
+
+    def handle_hup(self):
+        # Graceful shutdown: halt() calls stop(), which drains the workers.
+        raise StopIteration
+
+    def handle_term(self):
+        # Stop now, as the eventlet manager does with killpg().
+        self.stop(False)
+        raise StopIteration
+
 
 class SwiftGunicornApp(gunicorn.app.base.BaseApplication):
     def __init__(self, load_app, build_cfg, logger, report_failure=None):
@@ -955,8 +990,9 @@ class SwiftGunicornApp(gunicorn.app.base.BaseApplication):
     def reload(self):
         # BaseApplication.reload() first replaces self.cfg with Gunicorn's
         # defaults. Build the replacement before discarding the live config so
-        # a bad edit on SIGHUP leaves the running listener and worker settings
-        # intact instead of making the arbiter rebind its default address.
+        # a bad edit on a reload leaves the running listener and worker
+        # settings intact instead of making the arbiter rebind its default
+        # address.
         try:
             cfg = self.build_cfg()
         except TopologyChanged:
@@ -1223,8 +1259,9 @@ def common_config():
     cfg.set('header_map', 'dangerous')
 
     # Bounds only the arbiter's own waits: Arbiter.reload() and a quick stop
-    # (SIGINT, SIGQUIT). Keep it below common.manager.KILL_WAIT. The workers
-    # replace it with [DEFAULT] graceful_shutdown_timeout (see swift_run).
+    # (SIGTERM, SIGINT, SIGQUIT). Keep it below common.manager.KILL_WAIT.
+    # The workers replace it with [DEFAULT] graceful_shutdown_timeout (see
+    # swift_run).
     cfg.set('graceful_timeout', 5)
 
     _set_request_limits(cfg)
@@ -1313,10 +1350,10 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
     def note_passthrough(signum, _frame):
         passthrough_signals.append(signum)
 
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT,
+                   signal.SIGHUP):
         signal.signal(signum, note_stop)
-    for signum in (signal.SIGHUP, signal.SIGUSR1):
-        signal.signal(signum, note_reload)
+    signal.signal(signal.SIGUSR1, note_reload)
     # TTIN/TTOU used to reach a gunicorn arbiter directly; keep them working
     for signum in (signal.SIGTTIN, signal.SIGTTOU):
         signal.signal(signum, note_passthrough)
@@ -1397,7 +1434,7 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
                 logger.notice('Port %d left the ring; stopping PID %d',
                               port, pid)
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    os.kill(pid, signal.SIGHUP)
                 except OSError:
                     pass
                 drop(pid)
@@ -1434,7 +1471,7 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
         return None
 
     def refusal():
-        """Why this SIGHUP is refused, or None to go ahead. A refused
+        """Why this reload is refused, or None to go ahead. A refused
         reload keeps the running arbiters rather than half-applying a change
         they should not see.
         """
@@ -1467,7 +1504,7 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
 
     def arm_reports():
         """Ask every arbiter for a fresh report. Each one reloads exactly
-        once per SIGHUP, so a worker still starting up under the old config
+        once per reload, so a worker still starting up under the old config
         reports the old generation and no longer counts.
         """
         for pid in children:
@@ -1559,17 +1596,14 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
                 pass
             while passthrough_signals:
                 forward(passthrough_signals.pop(0))
-            hangup = False
+            # Signals do not queue, so a child can see one delivery for a
+            # burst of them. Reload once for the lot, or the supervisor waits
+            # for a generation no arbiter reaches.
+            reload_now = False
             while reload_signals:
-                signum = reload_signals.pop(0)
-                if signum == signal.SIGHUP:
-                    # Signals do not queue, so a child can see one delivery
-                    # for a burst of them. Reload once for the lot, or the
-                    # supervisor waits for a generation no arbiter reaches.
-                    hangup = True
-                else:
-                    forward(signum)     # SIGUSR1 just reopens logs
-            if hangup:
+                reload_signals.pop()
+                reload_now = True
+            if reload_now:
                 refused = refusal()
                 last_ring_check[0] = time.monotonic()
                 if refused:
@@ -1578,7 +1612,7 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
                     arm_reports()
                     reported.clear()
                     notified = False
-                    forward(signal.SIGHUP)
+                    forward(signal.SIGUSR1)
             elif time.monotonic() - last_ring_check[0] >= ring_check_interval:
                 last_ring_check[0] = time.monotonic()
                 poll_desired()
@@ -1593,7 +1627,7 @@ def _supervise_per_port(get_desired, logger, run_one_port, on_ready,
         shut_down(stop_signal[0])
     except BaseException:
         # never leave arbiters running with nothing supervising them
-        shut_down(signal.SIGTERM)
+        shut_down(signal.SIGHUP)
         raise
     finally:
         signal.set_wakeup_fd(old_wakeup_fd)
@@ -1672,13 +1706,14 @@ def _listener_owned_by_session(port, sid):
 
 
 def _check_binds_bindable(binds):
-    # Probe each configured bind address for --test-config. On SIGHUP gunicorn
-    # closes its current listeners before binding a changed address, so an
-    # unbindable bind (a bind_ip not on this host, or a changed bind_port that
-    # another process already owns) would pass validation and then destroy the
-    # live service. EADDRINUSE is tolerated ONLY for the reload target's own
-    # (unchanged) listener -- identified by session via SWIFT_RELOAD_OWNER_SID,
-    # set by swift-reload; any other occupant fails validation.
+    # Probe each configured bind address for --test-config. On a reload
+    # gunicorn closes its current listeners before binding a changed address,
+    # so an unbindable bind (a bind_ip not on this host, or a changed
+    # bind_port that another process already owns) would pass validation and
+    # then destroy the live service. EADDRINUSE is tolerated ONLY for the
+    # reload target's own (unchanged) listener -- identified by session via
+    # SWIFT_RELOAD_OWNER_SID, set by swift-reload; any other occupant fails
+    # validation.
     owner = os.environ.get('SWIFT_RELOAD_OWNER_SID')
     owner_sid = int(owner) if owner and owner.isdigit() else None
     for addr in (binds if isinstance(binds, list) else [binds]):
@@ -1802,7 +1837,7 @@ def run_wsgi(conf_path, app_section, *args, **kwargs):
 
     # Configure gunicorn. build_cfg is re-invoked on every (re)load (see
     # SwiftGunicornApp.load_config), so re-read the conf file here: a reload
-    # (SIGHUP) then picks up changed bind/workers/threads/TLS/user, not just
+    # (SIGUSR1) then picks up changed bind/workers/threads/TLS/user, not just
     # the reloaded app pipeline. reload_constraints() re-reads swift.conf.
     generation = [0]
 
@@ -1877,7 +1912,7 @@ def run_wsgi(conf_path, app_section, *args, **kwargs):
         # post_worker_init runs in each worker after the app is loaded and just
         # before it accepts, so the first to fire means a worker can serve;
         # address the master's pid-socket (the one swift-reload bound), and it
-        # re-fires for new workers after a SIGHUP reload (which swift-reload
+        # re-fires for new workers after a reload (which swift-reload
         # --wait depends on). systemd is handled separately: gunicorn's arbiter
         # already sd_notify's READY=1 from the master (the unit's main PID), so
         # drop NOTIFY_SOCKET here -- a worker's systemd datagram would be
@@ -1989,7 +2024,7 @@ def run_wsgi(conf_path, app_section, *args, **kwargs):
         ports_memo = {}
 
         def get_desired():
-            # called on SIGHUP and on the ring_check_interval poll; the
+            # called on a reload and on the ring_check_interval poll; the
             # memo keeps the BindPortsCache across polls
             return _servers_per_port_ports(
                 appconfig(conf_path, name=app_section), app_section,

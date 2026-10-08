@@ -952,31 +952,18 @@ def set_read_timeout(sock, timeout):
             pass
 
 
-def signal_for(action, child=False, uses_eventlet=USE_EVENTLET):
-    """Return the signal number for a shutdown ``action`` against a server
-    running in the given mode.
+def signal_for(action):
+    """Return the signal number for a shutdown ``action``.
 
-    eventlet and gunicorn interpret signals differently (eventlet: SIGHUP =
-    graceful shutdown, SIGUSR1 = seamless reload; gunicorn: SIGTERM = graceful,
-    SIGHUP = reload, SIGUSR1 = reopen logs), so a CLI signalling a server that
-    runs the *other* mode must use the target's mapping rather than its own
-    constants -- otherwise e.g. ``reload`` shuts an eventlet server down.
+    Both modes read these the same way. gunicorn's own mapping differs (HUP =
+    reload, USR1 = reopen logs, TERM = graceful), so patch_gunicorn() and
+    _SwiftArbiter give it eventlet's meanings. A CLI therefore does not need
+    to know which mode its target runs.
 
     :param action: one of 'graceful', 'seamless', 'default'
-    :param child: True to signal child/worker processes
-    :param uses_eventlet: the target server's mode (default: this process's)
     """
-    if uses_eventlet:
-        # child variants match the parent's under eventlet
-        return {'graceful': signal.SIGHUP,
-                'seamless': signal.SIGUSR1,
-                'default': signal.SIGTERM}[action]
-    if child:
-        return {'graceful': signal.SIGTERM,
-                'seamless': signal.SIGTERM,
-                'default': signal.SIGINT}[action]
-    return {'graceful': signal.SIGTERM,
-            'seamless': signal.SIGHUP,
+    return {'graceful': signal.SIGHUP,
+            'seamless': signal.SIGUSR1,
             'default': signal.SIGTERM}[action]
 
 

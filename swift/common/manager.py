@@ -762,18 +762,15 @@ class Server(object):
     def kill_running_pids(self, **kwargs):
         """Kill running pids
 
-        :param graceful: if True, send the graceful-shutdown signal to
-                         supporting servers (SIGHUP for eventlet, SIGTERM for
-                         gunicorn)
-        :param seamless: if True, send the seamless-reload signal to
-                         supporting servers (SIGUSR1 for eventlet, SIGHUP for
-                         gunicorn)
+        :param graceful: if True, send the graceful-shutdown signal (SIGHUP)
+                         to supporting servers
+        :param seamless: if True, send the seamless-reload signal (SIGUSR1)
+                         to supporting servers
 
         :returns: a dict mapping pids (ints) to pid_files (paths)
 
         """
-        sig = self._action_signal(self._shutdown_action(**kwargs),
-                                  child=False, **kwargs)
+        sig = signal_for(self._shutdown_action(**kwargs))
         return self.signal_pids(sig, **kwargs)
 
     def _shutdown_action(self, **kwargs):
@@ -801,49 +798,8 @@ class Server(object):
             modes.add(True if mode is None else mode)
         return modes.pop() if len(modes) == 1 else None
 
-    def _action_signal(self, action, child, **kwargs):
-        # Pick the signal for the *target server's* mode, so a CLI running the
-        # other mode doesn't misfire -- e.g. SIGHUP reloads a gunicorn server
-        # but shuts an eventlet one down.
-        mode = self._target_uses_eventlet(**kwargs)
-        if mode is False and action == 'default' and not child \
-                and self.server in GRACEFUL_SHUTDOWN_SERVERS:
-            # SIGTERM drains a gunicorn server. Stop it now, as eventlet does
-            return signal.SIGINT
-        if mode is not None:
-            return signal_for(action, child=child, uses_eventlet=mode)
-        # Unknown mode: choose the signal that cannot make things worse, and
-        # warn so the operator knows what was sent and how to avoid the
-        # ambiguity (pin USE_EVENTLET in the server's environment; servers
-        # started by this swift-init pin it automatically).
-        if action == 'seamless':
-            # eventlet's USR1: correct for eventlet, and a gunicorn master
-            # only reopens its logs -- it will NOT reload.
-            print('Warning: could not determine whether %s runs eventlet '
-                  'or gunicorn; sending eventlet\'s seamless-reload signal '
-                  '(USR1). A gunicorn master treats USR1 as "reopen logs" '
-                  'and will NOT reload. Pin USE_EVENTLET in the server '
-                  'environment to avoid this.' % self.server,
-                  file=sys.stderr)
-            return signal_for(action, child=child, uses_eventlet=True)
-        if action == 'graceful':
-            # gunicorn's SIGTERM stops either mode -- eventlet just stops
-            # immediately instead of draining -- whereas eventlet's SIGHUP
-            # would make a gunicorn master reload instead of stop, and a
-            # subsequent start would collide with it.
-            print('Warning: could not determine whether %s runs eventlet '
-                  'or gunicorn; sending SIGTERM, which stops either but '
-                  'skips eventlet\'s graceful drain. Pin USE_EVENTLET in '
-                  'the server environment to avoid this.' % self.server,
-                  file=sys.stderr)
-        # 'default' needs no warning: SIGTERM stops both modes.
-        return signal_for(action, child=child, uses_eventlet=False)
-
     def kill_child_pids(self, **kwargs):
         """Kill child pids, leaving server overseer to respawn them
-
-        The signal is chosen for the target server's mode (see
-        :func:`swift.common.concurrency.signal_for`).
 
         :param graceful: if True, send the graceful signal to supporting
                          servers
@@ -853,8 +809,7 @@ class Server(object):
         :returns: a dict mapping pids (ints) to pid_files (paths)
 
         """
-        sig = self._action_signal(self._shutdown_action(**kwargs),
-                                  child=True, **kwargs)
+        sig = signal_for(self._shutdown_action(**kwargs))
         return self.signal_children(sig, **kwargs)
 
     def status(self, pids=None, **kwargs):

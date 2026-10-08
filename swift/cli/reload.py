@@ -94,34 +94,21 @@ def main(args=None):
 
     cmd, script = validate_manager_pid(args.pid)
 
-    # Send the seamless-reload signal for the target's mode, not this
-    # process's: gunicorn reads eventlet's SIGUSR1 as "reopen logs", not
-    # reload.
-    try:
-        target = pid_uses_eventlet(args.pid)
-    except OSError:
-        # Truly unknown (unreadable environment). USR1 is still the safe
-        # choice -- a gunicorn master only reopens its logs -- but say so.
-        print('Warning: could not read the mode of pid %s; sending '
-              'eventlet\'s USR1, which a gunicorn master treats as '
-              '"reopen logs" -- it will NOT reload. Pin USE_EVENTLET in '
-              'the server environment to avoid this.'
-              % args.pid, file=sys.stderr)
-        target = None
-    if target is None:
-        # Readable but unpinned: a server started before swift-init pinned
-        # USE_EVENTLET on spawn -- legacy eventlet.
-        target = True
-    sig = signal_for('seamless', uses_eventlet=target)
+    sig = signal_for('seamless')
 
     if args.verbose:
         print("Checking config for %s" % script)
-    # --test-config picks its mode from USE_EVENTLET in its own env, so pin it
-    # to the target's; else a gunicorn server is validated via the eventlet
-    # path and gunicorn-only config errors slip through, crashing the master
-    # on SIGHUP.
+    # --test-config picks its mode from USE_EVENTLET in its own env, so pin
+    # it to the target's; else a gunicorn server is validated via the
+    # eventlet path and gunicorn-only config errors reach the reload, which
+    # then refuses it. An unreadable or unpinned environment means a server
+    # started before swift-init pinned the mode, i.e. legacy eventlet.
+    try:
+        target = pid_uses_eventlet(args.pid)
+    except OSError:
+        target = None
     env = dict(os.environ)
-    env['USE_EVENTLET'] = 'true' if target else 'false'
+    env['USE_EVENTLET'] = 'false' if target is False else 'true'
     # The target is a session leader (validate_manager_pid required sid==pid),
     # so its pid is its workers' sid. Pass it so bind validation tolerates an
     # in-use port only for this server's own listener, not another process on

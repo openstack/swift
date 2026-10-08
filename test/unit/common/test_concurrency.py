@@ -62,33 +62,14 @@ class TestSocketTimeoutHelpers(unittest.TestCase):
 
 
 class TestSignalFor(unittest.TestCase):
-    # signal_for is a pure mapping, so assert both modes regardless of the
-    # process's own mode.
-    def test_eventlet_mapping(self):
-        self.assertEqual(signal_for('graceful', uses_eventlet=True),
-                         signal.SIGHUP)
-        self.assertEqual(signal_for('seamless', uses_eventlet=True),
-                         signal.SIGUSR1)
-        self.assertEqual(signal_for('default', uses_eventlet=True),
-                         signal.SIGTERM)
-        # child variants match the parent under eventlet
-        self.assertEqual(
-            signal_for('seamless', child=True, uses_eventlet=True),
-            signal.SIGUSR1)
+    # One mapping for both modes, parent and child alike.
+    def test_mapping(self):
+        self.assertEqual(signal_for('graceful'), signal.SIGHUP)
+        self.assertEqual(signal_for('seamless'), signal.SIGUSR1)
+        self.assertEqual(signal_for('default'), signal.SIGTERM)
 
-    def test_gunicorn_mapping(self):
-        self.assertEqual(signal_for('graceful', uses_eventlet=False),
-                         signal.SIGTERM)
-        self.assertEqual(signal_for('seamless', uses_eventlet=False),
-                         signal.SIGHUP)
-        self.assertEqual(signal_for('default', uses_eventlet=False),
-                         signal.SIGTERM)
-        self.assertEqual(
-            signal_for('seamless', child=True, uses_eventlet=False),
-            signal.SIGTERM)
-        self.assertEqual(
-            signal_for('default', child=True, uses_eventlet=False),
-            signal.SIGINT)
+    def test_unknown_action(self):
+        self.assertRaises(KeyError, signal_for, 'restart')
 
 
 @unittest.skipIf(USE_EVENTLET, "Only tested when eventlet is disabled")

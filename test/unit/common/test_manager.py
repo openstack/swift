@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import io
 import unittest
 from test.unit import temptree
 
@@ -1065,11 +1064,7 @@ class TestServer(unittest.TestCase):
             self.assertEqual(len(all_pids), 1)
             self.assertTrue(os.path.exists(os.path.join(t, 'thing-doer.pid')))
 
-    @mock.patch('swift.common.manager.pid_uses_eventlet', return_value=None)
-    def test_kill_running_pids(self, mock_mode):
-        # pid_uses_eventlet returns None (readable but unpinned), which
-        # means a legacy eventlet server; per-target resolution is covered
-        # separately.
+    def test_kill_running_pids(self):
         pid_files = (
             ('object-server.pid', 1),
             ('object-replicator1.pid', 11),
@@ -1103,11 +1098,8 @@ class TestServer(unittest.TestCase):
             pids = server.kill_running_pids(graceful=True)
             self.assertEqual(len(pids), 1)
             self.assertIn(1, pids)
-            # the mock pids are unpinned, i.e. legacy eventlet: graceful
-            # keeps eventlet's drain semantics regardless of CLI mode
-            self.assertEqual(
-                manager.os.pid_sigs[1],
-                [manager.signal_for('graceful', uses_eventlet=True)])
+            self.assertEqual(manager.os.pid_sigs[1],
+                             [manager.signal_for('graceful')])
             # start up other servers
             manager.os = MockOs([11, 12])
             # test multi server kill & ignore graceful on unsupported server
@@ -1122,23 +1114,6 @@ class TestServer(unittest.TestCase):
                                  [signal.SIGTERM])
             # and the other pid is of course not signaled
             self.assertNotIn(1, manager.os.pid_sigs)
-
-    def test_kill_running_pids_uses_target_mode(self):
-        # When the target's mode is readable, the signal for THAT mode is sent
-        # (not this process's), so a CLI in the other mode doesn't misfire.
-        files, running_pids = ('object-server.pid',), (1,)
-        for target_eventlet in (True, False):
-            with temptree(files, running_pids) as t:
-                manager.RUN_DIR = t
-                manager.os = MockOs([1])
-                server = manager.Server('object', run_dir=t)
-                with mock.patch('swift.common.manager.pid_uses_eventlet',
-                                return_value=target_eventlet):
-                    server.kill_running_pids(graceful=True)
-                self.assertEqual(
-                    manager.os.pid_sigs[1],
-                    [manager.signal_for('graceful',
-                                        uses_eventlet=target_eventlet)])
 
     def test_status(self):
         conf_files = (
@@ -2486,63 +2461,9 @@ class TestManager(unittest.TestCase):
         self.assertEqual(m.cmd_was_called, True)
 
 
-class TestUnknownModeSignals(unittest.TestCase):
-    # With an unknown target mode the signal must not be able to make
-    # things worse: seamless keeps eventlet's USR1 (a gunicorn master only
-    # reopens logs), while graceful/default use the common SIGTERM path
-    # (eventlet's SIGHUP would make a gunicorn master reload instead of
-    # stop, colliding with the subsequent start).
-
-    def _signal(self, action, mode):
-        server = manager.Server('proxy-server')
-        with mock.patch.object(manager.Server, '_target_uses_eventlet',
-                               return_value=mode), \
-                mock.patch('sys.stderr', new_callable=io.StringIO) as err:
-            sig = server._action_signal(action, child=False)
-        return sig, err.getvalue()
-
-    def test_seamless_unknown_is_usr1_with_warning(self):
-        sig, err = self._signal('seamless', None)
-        self.assertEqual(sig, signal.SIGUSR1)
-        self.assertIn('will NOT reload', err)
-
-    def test_graceful_unknown_is_sigterm_with_warning(self):
-        sig, err = self._signal('graceful', None)
-        self.assertEqual(sig, signal.SIGTERM)
-        self.assertIn('skips eventlet', err)
-
-    def test_default_unknown_is_sigterm_silently(self):
-        sig, err = self._signal('default', None)
-        self.assertEqual(sig, signal.SIGTERM)
-        self.assertEqual(err, '')
-
-    def test_known_modes_are_silent(self):
-        sig, err = self._signal('graceful', True)
-        self.assertEqual(sig, signal.SIGHUP)
-        self.assertEqual(err, '')
-        sig, err = self._signal('graceful', False)
-        self.assertEqual(sig, signal.SIGTERM)
-        self.assertEqual(err, '')
-
-    def _known_signal(self, server_name, action, mode, child=False):
-        server = manager.Server(server_name)
-        with mock.patch.object(manager.Server, '_target_uses_eventlet',
-                               return_value=mode):
-            return server._action_signal(action, child=child)
-
-    def test_stop_is_a_quick_stop_for_a_gunicorn_server(self):
-        # SIGTERM would drain without a limit, eventlet stops at once
-        self.assertEqual(signal.SIGINT,
-                         self._known_signal('object-server', 'default', False))
-        self.assertEqual(signal.SIGTERM, self._known_signal(
-            'object-server', 'graceful', False))
-        self.assertEqual(signal.SIGTERM,
-                         self._known_signal('object-server', 'default', True))
-        # daemons and child pids keep their signals
-        self.assertEqual(signal.SIGTERM, self._known_signal(
-            'object-replicator', 'default', False))
-        self.assertEqual(signal.SIGINT, self._known_signal(
-            'object-server', 'default', False, child=True))
+class TestTargetMode(unittest.TestCase):
+    # _target_uses_eventlet still picks the reload strategy in Manager.reload.
+    # The signals no longer depend on it.
 
     def _consensus(self, modes):
         server = manager.Server('proxy-server')

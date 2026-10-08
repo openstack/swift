@@ -244,9 +244,9 @@ class TestMain(unittest.TestCase):
         ], env=mock.ANY)
         self.assertEqual(self.mock_kill.mock_calls, [])
 
-    def test_unreadable_target_mode_warns_and_uses_usr1(self):
-        # If the target's environment can't be read at all, warn and still
-        # send eventlet's USR1 (a gunicorn master only reopens its logs).
+    def test_unreadable_target_mode_still_sends_usr1(self):
+        # The seamless signal is the same in both modes, so an unreadable
+        # environment changes nothing. Validation falls back to eventlet.
         self.mock_validate.return_value = (
             ['/usr/bin/swift-proxy-server', '/etc/swift/proxy-server.conf'],
             'swift-proxy-server')
@@ -254,8 +254,7 @@ class TestMain(unittest.TestCase):
         reload.main(['123', '-w'])
         self.assertEqual(self.mock_kill.mock_calls,
                          [mock.call(123, signal.SIGUSR1)])
-        self.assertIn('could not read the mode of pid 123',
-                      self.mock_stderr.getvalue())
+        self.assertEqual('', self.mock_stderr.getvalue())
         env = self.mock_check_call.call_args[1]['env']
         self.assertEqual(env['USE_EVENTLET'], 'true')
 
