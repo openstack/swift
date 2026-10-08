@@ -29,6 +29,7 @@ import time
 from collections import deque
 import weakref
 
+from swift.common import concurrency
 from swift.common.concurrency import USE_EVENTLET
 from swift.common.manager import KILL_WAIT
 
@@ -181,6 +182,94 @@ class TestNoContentKeepsContentLength(unittest.TestCase):
     def test_200_head_keeps_its_content_length(self):
         resp = self._start_response('200 OK', [('Content-Length', '42')])
         self.assertIn(('Content-Length', '42'), resp.headers)
+
+
+class FakeInput:
+    """Stand-in for the wsgi.input wrappers in swift.common.wsgi_gunicorn."""
+
+    def __init__(self, body=b'', error=None, continue_sent=True):
+        self._buf = body
+        self._error = error
+        self.continue_sent = continue_sent
+        self.bytes_read = 0
+        self.saw_eof = False
+        self.reads = 0
+
+    def read(self, size=-1):
+        self.reads += 1
+        if self._error is not None:
+            raise self._error
+        data, self._buf = self._buf[:size], self._buf[size:]
+        self.bytes_read += len(data)
+        if not data:
+            self.saw_eof = True
+        return data
+
+
+@unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
+class TestUndrainedRequestBody(unittest.TestCase):
+    # patch_gunicorn discards an unread request body before the close, the
+    # way eventlet.wsgi does. A close with bytes in the receive queue makes
+    # the kernel send RST, and the client loses the response.
+
+    def _response(self, inp, must_close=False):
+        import gunicorn.http.wsgi
+        from gunicorn.config import Config
+        wsgi_gunicorn.patch_gunicorn()
+        req = MagicMock()
+        req.method = 'PUT'
+        req.version = (1, 1)
+        req.headers = [('CONTENT-LENGTH', '5')]
+        req.should_close.return_value = False
+        req.swift_input = inp
+        resp = gunicorn.http.wsgi.Response(req, MagicMock(), Config())
+        resp.headers_sent = True  # close() must not write a response
+        resp.response_length = 5  # a keepalive response
+        resp.must_close = must_close
+        return resp
+
+    def test_an_unread_body_is_discarded(self):
+        inp = FakeInput(b'there')
+        resp = self._response(inp)
+        resp.close()
+        self.assertEqual(5, inp.bytes_read)
+        self.assertFalse(resp.must_close)  # the connection stays usable
+
+    def test_a_body_the_app_read_is_left_alone(self):
+        inp = FakeInput()
+        inp.bytes_read = 5
+        resp = self._response(inp)
+        resp.close()
+        self.assertEqual(0, inp.reads)
+        self.assertFalse(resp.must_close)
+
+    def test_a_closing_response_does_not_read_the_body(self):
+        # the app asked for the close, e.g. with Connection: close
+        inp = FakeInput(b'there')
+        resp = self._response(inp, must_close=True)
+        resp.close()
+        self.assertEqual(0, inp.reads)
+        self.assertTrue(resp.must_close)
+
+    def test_a_pending_100_continue_closes_instead(self):
+        # a read now sends the 100 after the final response
+        inp = FakeInput(b'there', continue_sent=False)
+        resp = self._response(inp)
+        resp.close()
+        self.assertEqual(0, inp.reads)
+        self.assertTrue(resp.must_close)
+
+    def test_a_broken_chunked_body_closes(self):
+        inp = FakeInput(error=concurrency.ChunkReadError('bad chunk'))
+        resp = self._response(inp)
+        resp.close()
+        self.assertTrue(resp.must_close)
+
+    def test_a_stalled_client_closes(self):
+        inp = FakeInput(error=socket.timeout('timed out'))
+        resp = self._response(inp)
+        resp.close()
+        self.assertTrue(resp.must_close)
 
 
 @unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')

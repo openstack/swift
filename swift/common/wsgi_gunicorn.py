@@ -165,6 +165,28 @@ def _worker_logger(worker):
             or worker.log)
 
 
+# Read size for the body discard, as in eventlet.wsgi.Input.discard().
+_DISCARD_CHUNK = 16384  # bytes
+
+
+def _discard_request_body(inp):
+    # Read the rest of the request body, so the connection can serve another
+    # request. Return False if a read fails. The caller then closes the
+    # connection.
+    if getattr(inp, 'continue_sent', True) is False:
+        # The client waits for the 100 Continue, so it sent no body. A
+        # read now sends the 100 after the final response. Eventlet also
+        # closes here.
+        return False
+    try:
+        while inp.read(_DISCARD_CHUNK):
+            pass
+    except (ChunkReadError, OSError):
+        # a broken chunked stream, or a client that stalled or disconnected
+        return False
+    return True
+
+
 def patch_gunicorn():
     # Idempotent: build_cfg() calls this on every (re)load, but the wrapping
     # patches below must not stack.
@@ -307,16 +329,20 @@ def patch_gunicorn():
 
     gunicorn.http.wsgi.Response.start_response = swift_start_response
 
-    # Close the connection if the app finished without draining the request
-    # body (client read timeout / abort). Checked once the response iterator is
-    # exhausted -- not at header time -- so full-duplex apps like ssync, which
-    # read the body while responding, are not cut off early.
+    # The app does not always read the request body before it answers.
+    # Discard the rest, so the connection can serve another request. A close
+    # with bytes still in the receive queue makes the kernel send RST, and
+    # the client loses the response it has not read.
+    # Checked once the response iterator is exhausted -- not at header time --
+    # so full-duplex apps like ssync, which read the body while responding,
+    # are not cut off early.
     orig_response_close = gunicorn.http.wsgi.Response.close
 
     def swift_response_close(self):
         inp = getattr(self.req, 'swift_input', None)
         if inp is not None and _request_body_undrained(self.req, inp):
-            self.force_close()
+            if self.should_close() or not _discard_request_body(inp):
+                self.force_close()
         return orig_response_close(self)
 
     gunicorn.http.wsgi.Response.close = swift_response_close
