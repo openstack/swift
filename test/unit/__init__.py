@@ -20,7 +20,6 @@ import copy
 import logging
 import logging.handlers
 import sys
-import threading
 from contextlib import contextmanager
 from collections import defaultdict
 from collections.abc import Iterable
@@ -29,7 +28,8 @@ from numbers import Number
 from tempfile import NamedTemporaryFile
 import time
 from swift.common.concurrency import (
-    greenpool, debug as eventlet_debug, socket, sleep, USE_EVENTLET
+    greenpool, debug as eventlet_debug, socket, sleep, USE_EVENTLET,
+    CooperativeLock
 )
 from tempfile import mkdtemp, mkstemp, gettempdir
 import traceback
@@ -1087,7 +1087,9 @@ def fake_http_connect(*code_iter, **kwargs):
     unexpected_requests = []
     # Threads connect concurrently. Take the status, headers and body of one
     # response together, or two connections get mixed responses.
-    iter_lock = threading.Lock()
+    # CooperativeLock is a no-op under eventlet, where a suspended
+    # greenthread can hold a real lock and deadlock the hub.
+    iter_lock = CooperativeLock()
 
     def connect(*args, **ckwargs):
         if kwargs.get('slow_connect', False):
@@ -1415,7 +1417,9 @@ def fake_ec_node_response(node_frags, policy):
     call_count = {}  # maps node index to get_response call count for node
     # Threads call get_response concurrently. Build the node map once, and
     # count the calls for a node without a lost update.
-    state_lock = threading.Lock()
+    # CooperativeLock is a no-op under eventlet, where a suspended
+    # greenthread can hold a real lock and deadlock the hub.
+    state_lock = CooperativeLock()
 
     def _build_node_map(req, policy):
         part = utils.split_path(req['path'], 5, 5, True)[1]
