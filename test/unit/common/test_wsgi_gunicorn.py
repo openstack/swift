@@ -2677,3 +2677,35 @@ class TestReloadValidatesBeforeApplying(_BuildCfgHarness):
         with self.assertRaises(TopologyChanged) as caught:
             build_cfg()
         self.assertIn('restart the server', str(caught.exception))
+
+
+@unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
+class TestKeepaliveTimeoutLogging(unittest.TestCase):
+    def setUp(self):
+        wsgi_gunicorn.patch_gunicorn()
+        from gunicorn.workers.gthread import ThreadWorker
+        self.cls = ThreadWorker
+        self.worker = ThreadWorker.__new__(ThreadWorker)
+        self.worker.app = MagicMock()
+        self.worker.app.swift_logger = debug_logger()
+        self.worker.log = MagicMock()
+        self.worker.poller = MagicMock()
+        self.worker.nr_conns = 1
+        self.conn = MagicMock()
+        self.conn.client = ('1.2.3.4', 5678)
+        self.worker.keepalived_conns = deque([self.conn])
+
+    def test_an_expired_connection_is_logged(self):
+        self.conn.timeout = time.monotonic() - 1
+        self.cls.murder_keepalived(self.worker)
+        self.assertEqual(
+            ["Client timed out: ('1.2.3.4', 5678)"],
+            self.worker.app.swift_logger.get_lines_for_level('debug'))
+        self.assertEqual([], list(self.worker.keepalived_conns))
+
+    def test_a_live_connection_is_not_logged(self):
+        self.conn.timeout = time.monotonic() + 60
+        self.cls.murder_keepalived(self.worker)
+        self.assertEqual(
+            [], self.worker.app.swift_logger.get_lines_for_level('debug'))
+        self.assertEqual([self.conn], list(self.worker.keepalived_conns))
