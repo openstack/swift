@@ -2752,7 +2752,12 @@ class ECFragGetter(GetterBase):
                 self.app.client_timeout)
             self.logger.increment('object.client_timeouts')
         except GeneratorExit:
-            warn = True
+            # No ChunkWriteTimeout reaches the branch above in thread mode:
+            # the server bounds the client write, and logs the slow client.
+            timed_out = self.req.environ.get('swift.client_write_timeout')
+            if timed_out:
+                self.logger.increment('object.client_timeouts')
+            warn = not timed_out
             req_range = self.backend_headers['Range']
             if req_range:
                 req_range = Range(req_range)

@@ -1128,6 +1128,45 @@ class TestHandleRequestClientTimeout(unittest.TestCase):
         # the access log line is still written
         self.worker.log.access.assert_called_once()
 
+    def _real_response(self):
+        import gunicorn.http.wsgi
+        from gunicorn.config import Config
+        req = MagicMock()
+        req.method = 'GET'
+        req.version = (1, 1)
+        req.headers = []
+        req.swift_env = {}
+        resp = gunicorn.http.wsgi.Response(req, MagicMock(), Config())
+        resp.start_response('200 OK', [('Content-Length', '4')])
+        return resp
+
+    def test_response_write_timeout_marks_the_request(self):
+        resp = self._real_response()
+        with mock.patch('gunicorn.http.wsgi.util.write',
+                        side_effect=socket.timeout('timed out')):
+            self.assertRaises(socket.timeout, resp.write, b'body')
+        self.assertTrue(resp.req.swift_env['swift.client_write_timeout'])
+
+    def test_response_write_etimedout_does_not_mark_the_request(self):
+        resp = self._real_response()
+        with mock.patch('gunicorn.http.wsgi.util.write',
+                        side_effect=socket.timeout(errno.ETIMEDOUT, 'x')):
+            self.assertRaises(socket.timeout, resp.write, b'body')
+        self.assertEqual({}, resp.req.swift_env)
+
+    def test_slow_client_warning_reaches_the_app_logger(self):
+        del self.worker.swift_logger          # as in a real worker
+        self.worker.app = MagicMock()
+        self.worker.app.swift_logger = debug_logger()
+        resp = MagicMock()
+        resp.write.side_effect = socket.timeout('timed out')
+        self.assertIs(False, self._handle(iter([MagicMock()]), resp))
+        self.worker.log.exception.assert_not_called()
+        self.assertEqual(
+            ['Client did not read the response within 60s: '
+             "('1.2.3.4', 5678)"],
+            self.worker.app.swift_logger.get_lines_for_level('warning'))
+
     def test_response_write_etimedout_is_not_a_slow_client(self):
         resp = MagicMock()
         resp.write.side_effect = socket.timeout(errno.ETIMEDOUT, 'timed out')

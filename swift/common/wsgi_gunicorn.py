@@ -155,6 +155,17 @@ def _request_body_undrained(req, inp):
     return chunked and not getattr(inp, 'saw_eof', True)
 
 
+def _worker_logger(worker):
+    """The Swift logger of a gunicorn worker, or gunicorn's own logger.
+
+    The arbiter passes the application to every worker, and only the
+    application holds the Swift logger.
+    """
+    return (getattr(worker, 'swift_logger', None)
+            or getattr(getattr(worker, 'app', None), 'swift_logger', None)
+            or worker.log)
+
+
 def patch_gunicorn():
     # Idempotent: build_cfg() calls this on every (re)load, but the wrapping
     # patches below must not stack.
@@ -337,6 +348,7 @@ def patch_gunicorn():
         if expect_continue:
             env['HTTP_EXPECT'] = expect_value
         env['gunicorn.socket'] = sock
+        req.swift_env = env  # swift_response_write marks a slow client here
         env['wsgi.input'].get_socket = lambda: sock  # used by obj/server.py
 
         if expect_continue:
@@ -770,6 +782,23 @@ def patch_gunicorn():
     # traceback as "Socket error processing request." Log the slow client
     # once at WARNING instead, as the proxy did for ChunkWriteTimeout, and
     # return False so handle() closes the connection as before.
+    # The same timeout reaches handle_request only after gunicorn closed the
+    # app iterator, so mark the request here. ECFragGetter counts the slow
+    # client from this mark, because thread mode raises no ChunkWriteTimeout.
+    orig_response_write = gunicorn.http.wsgi.Response.write
+
+    def swift_response_write(self, arg):
+        try:
+            return orig_response_write(self, arg)
+        except socket.timeout as exc:
+            if exc.errno is None:
+                env = getattr(self.req, 'swift_env', None)
+                if env is not None:
+                    env['swift.client_write_timeout'] = True
+            raise
+
+    gunicorn.http.wsgi.Response.write = swift_response_write
+
     orig_handle_request = ThreadWorker.handle_request
 
     def swift_handle_request(self, req, conn):
@@ -778,9 +807,9 @@ def patch_gunicorn():
         except socket.timeout as exc:
             if exc.errno is not None:
                 raise  # ETIMEDOUT from the kernel, not the socket timeout
-            logger = getattr(self, 'swift_logger', None) or self.log
-            logger.warning('Client did not read the response within %ss: %s',
-                           _CLIENT_TIMEOUT, conn.client)
+            _worker_logger(self).warning(
+                'Client did not read the response within %ss: %s',
+                _CLIENT_TIMEOUT, conn.client)
             return False
 
     ThreadWorker.handle_request = swift_handle_request

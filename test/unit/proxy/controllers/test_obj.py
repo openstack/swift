@@ -8164,6 +8164,23 @@ class TestECFragGetter(BaseObjectControllerMixin, unittest.TestCase):
             {}, None, self.logger.thread_locals,
             self.logger)
 
+    def test_client_write_timeout_counts_a_slow_client(self):
+        # Thread mode raises no ChunkWriteTimeout. Count the server's mark,
+        # and do not report a disconnect.
+        self.getter.backend_headers = {'Range': None}
+        self.getter.source = mock.MagicMock()
+        part = FileLikeIter([b'something'])
+        with mock.patch.object(self.getter, '_get_next_response_part',
+                               return_value=(0, 8, 9, {}, part)):
+            parts = self.getter._iter_parts_from_response()
+            next(parts)
+            self.getter.req.environ['swift.client_write_timeout'] = True
+            parts.close()
+        self.assertEqual(
+            1, self.logger.statsd_client.get_stats_counts().get(
+                'object.client_timeouts'))
+        self.assertEqual([], self.logger.get_lines_for_level('warning'))
+
     def test_init_node_timeout(self):
         app = argparse.Namespace(node_timeout=2, recoverable_node_timeout=3)
         getter = obj.ECFragGetter(
