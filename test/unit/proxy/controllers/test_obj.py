@@ -1691,12 +1691,12 @@ class TestReplicatedObjController(CommonObjectControllerMixin,
         putter.node = {'ip': '1.2.3.4', 'port': 6200, 'device': 'sda'}
         putter.await_response.return_value = response
 
-        statuses, reasons, bodies, etags = controller._get_put_responses(
+        backend_responses = controller._get_put_responses(
             req, [putter], 1, final_phase=True, min_responses=1)
 
         # the 500 is not recorded; the slot pads out as unresponsive
-        self.assertEqual([503], statuses)
-        self.assertEqual([b''], bodies)
+        self.assertEqual([503], [r.status for r in backend_responses])
+        self.assertEqual([b''], [r.body for r in backend_responses])
         self.assertTrue(putter.failed)
         self.assertTrue(response.read.called)
         response.nuke_from_orbit.assert_called_once_with()
