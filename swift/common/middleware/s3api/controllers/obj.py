@@ -162,6 +162,12 @@ class ObjectController(Controller):
         """
         Handle GET Object request
         """
+        if req.headers.get('x-amz-content-sha256'):
+            # This check is a no-op for sigv2 requests, and S3Request has
+            # already made this check for all sigv4 *header auth* requests, but
+            # this extra check is needed for AWS compatibility in the special
+            # case of a sigv4 *query auth* object GET.
+            req.validate_content_sha256(req.headers['x-amz-content-sha256'])
         return self.GETorHEAD(req)
 
     @public

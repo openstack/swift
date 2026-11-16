@@ -125,6 +125,35 @@ class BaseS3ApiObj(object):
     def test_object_GET(self):
         self._test_object_GETorHEAD('GET')
 
+    def test_object_GET_query_v4_rejects_malformed_payload_hash(self):
+        amz_date = self.get_v4_amz_date_header()
+        req = Request.blank(
+            '/bucket/object',
+            params={
+                'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+                'X-Amz-Credential': 'test:tester/%s/us-east-1/s3/aws4_request'
+                                    % amz_date.split('T', 1)[0],
+                'X-Amz-Date': amz_date,
+                'X-Amz-Expires': '3600',
+                'X-Amz-SignedHeaders': 'host',
+                'X-Amz-Signature': 'hmac',
+            },
+            headers={'x-amz-content-sha256': 'invalid'})
+        status, _, body = self.call_s3api(req)
+        self.assertEqual(status.split()[0], '400')
+        self.assertEqual(self._get_error_code(body), 'InvalidArgument')
+        self.assertIn(b'<ArgumentValue>invalid</ArgumentValue>', body)
+
+    def test_object_GET_v2_accepts_malformed_payload_hash(self):
+        req = Request.blank(
+            '/bucket/object',
+            headers={'Authorization': 'AWS test:tester:hmac',
+                     'Date': self.get_date_header(),
+                     'x-amz-content-sha256': 'invalid'})
+        status, _, body = self.call_s3api(req)
+        self.assertEqual(status.split()[0], '200')
+        self.assertEqual(body, self.object_body)
+
     def test_object_HEAD(self):
         self._test_object_GETorHEAD('HEAD')
 
