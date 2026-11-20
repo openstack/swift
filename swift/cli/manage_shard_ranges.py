@@ -893,9 +893,9 @@ def analyze_shard_ranges(broker, args):
             print('Error reading shard ranges from container DB %s: %s' %
                   (args.path_to_file, exc), file=sys.stderr)
             return EXIT_ERROR
-        if not shard_data:
-            print('No shards found, nothing to do.')
-            return EXIT_SUCCESS
+    if not shard_data:
+        print('No shards found, nothing to do.')
+        return EXIT_SUCCESS
     for data in shard_data:
         # allow for incomplete shard range data that may have been scraped from
         # swift-container-info output
