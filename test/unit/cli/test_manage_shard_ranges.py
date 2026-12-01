@@ -33,9 +33,8 @@ from test.unit import mock_normal_timestamp_now, with_tempdir, BaseUnitTestCase
 class TestManageShardRanges(BaseUnitTestCase):
     def setUp(self):
         super().setUp()
-        self.testdir = os.path.join(mkdtemp(), 'tmp_test_cli_find_shards')
-        utils.mkdirs(self.testdir)
-        rmtree(self.testdir)
+        self.tmpdir = mkdtemp()
+        self.testdir = os.path.join(self.tmpdir, 'tmp_test_cli_find_shards')
         self.shard_data = [
             {'index': 0, 'lower': '', 'upper': 'obj09',
              'object_count': 10},
@@ -89,7 +88,8 @@ class TestManageShardRanges(BaseUnitTestCase):
         ]
 
     def tearDown(self):
-        rmtree(os.path.dirname(self.testdir))
+        super().tearDown()
+        rmtree(self.tmpdir, ignore_errors=True)
 
     def assert_shard_ranges_equal(self, expected, actual):
         self.assertEqual([dict(sr) for sr in expected],
@@ -1066,7 +1066,7 @@ class TestManageShardRanges(BaseUnitTestCase):
         check_user_exit(EOFError)
         check_user_exit(KeyboardInterrupt)
 
-    def test_analyze_stdin(self):
+    def test_analyze_stdin_without_shard_ranges(self):
         out = StringIO()
         err = StringIO()
         stdin = StringIO()
@@ -1075,14 +1075,12 @@ class TestManageShardRanges(BaseUnitTestCase):
         with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err), \
                 mock.patch('sys.stdin', stdin):
             ret = main(['-', 'analyze', '--json'])
-        self.assertEqual(1, ret)
-        expected = [
-            'Found no complete sequence of shard ranges.',
-            'Repairs necessary to fill gaps.',
-            'Gap filling not supported by this tool. No repairs performed.',
-        ]
+        self.assertEqual(['No shards found, nothing to do.'],
+                         out.getvalue().splitlines())
+        self.assertEqual('', err.getvalue())
+        self.assertEqual(0, ret)
 
-        self.assertEqual(expected, out.getvalue().splitlines())
+    def test_analyze_stdin_with_ok_shard_ranges(self):
         broker = self._make_broker()
         broker.update_metadata({'X-Container-Sysmeta-Sharding':
                                 (True, Timestamp.now().internal)})
@@ -1139,6 +1137,40 @@ class TestManageShardRanges(BaseUnitTestCase):
             '    10 object records being moved to the chosen shard ranges.',
         ]
         self.assertEqual(expected, out.getvalue().splitlines())
+
+    def test_analyze_stdin_with_json_not_a_list(self):
+        out = StringIO()
+        err = StringIO()
+        stdin = StringIO()
+        stdin.write(json.dumps({}))  # not a list
+        stdin.seek(0)
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err), \
+                mock.patch('sys.stdin', stdin):
+            with self.assertRaises(SystemExit) as cm:
+                main(['-', 'analyze', '--json'])
+        self.assertEqual(['Failed to load valid shard range data: '
+                          'ValueError: Shard data must be a list of dicts'],
+                         err.getvalue().splitlines())
+        self.assertEqual('', out.getvalue())
+        self.assertEqual(2, cm.exception.code)
+
+    def test_analyze_stdin_with_non_json(self):
+        out = StringIO()
+        err = StringIO()
+        stdin = StringIO()
+        stdin.write('not json')
+        stdin.seek(0)
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err), \
+                mock.patch('sys.stdin', stdin):
+            with self.assertRaises(SystemExit) as cm:
+                main(['-', 'analyze', '--json'])
+        err_lines = err.getvalue().splitlines()
+        self.assertEqual(1, len(err_lines))
+        self.assert_starts_with(
+            err_lines[0],
+            'Failed to load valid shard range data: JSONDecodeError:')
+        self.assertEqual('', out.getvalue())
+        self.assertEqual(2, cm.exception.code)
 
     def test_analyze_json_file_with_same_name_db(self):
         broker = self._make_broker()
@@ -1226,6 +1258,55 @@ class TestManageShardRanges(BaseUnitTestCase):
              % (missing_file, os.path.realpath(missing_file)),
              "DB doesn't exist"],
             err.getvalue().splitlines())
+
+    def test_analyze_json_file_without_shard_ranges(self):
+        input_file = os.path.join(self.tmpdir, 'shards.json')
+        with open(input_file, 'w') as fd:
+            json.dump([], fd)
+
+        out = StringIO()
+        err = StringIO()
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+            ret = main([input_file, 'analyze', '--json'])
+
+        self.assertEqual(['No shards found, nothing to do.'],
+                         out.getvalue().splitlines())
+        self.assertEqual(0, ret)
+        self.assertEqual('', err.getvalue())
+
+    def test_analyze_json_file_with_json_not_a_list(self):
+        input_file = os.path.join(self.tmpdir, 'shards.json')
+        with open(input_file, 'w') as fd:
+            json.dump({}, fd)
+
+        out = StringIO()
+        err = StringIO()
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+            with self.assertRaises(SystemExit) as cm:
+                main([input_file, 'analyze', '--json'])
+        self.assertEqual(['Failed to load valid shard range data: '
+                          'ValueError: Shard data must be a list of dicts'],
+                         err.getvalue().splitlines())
+        self.assertEqual('', out.getvalue())
+        self.assertEqual(2, cm.exception.code)
+
+    def test_analyze_json_file_with_non_json(self):
+        input_file = os.path.join(self.tmpdir, 'shards.json')
+        with open(input_file, 'w') as fd:
+            fd.write('not json')
+
+        out = StringIO()
+        err = StringIO()
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+            with self.assertRaises(SystemExit) as cm:
+                main([input_file, 'analyze', '--json'])
+        err_lines = err.getvalue().splitlines()
+        self.assertEqual(1, len(err_lines))
+        self.assert_starts_with(
+            err_lines[0],
+            'Failed to load valid shard range data: JSONDecodeError:')
+        self.assertEqual('', out.getvalue())
+        self.assertEqual(2, cm.exception.code)
 
     def test_analyze_db_file_without_shard_ranges(self):
         broker = self._make_broker()
