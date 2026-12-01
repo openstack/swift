@@ -2178,6 +2178,7 @@ class BaseDiskFileReader(object):
         return self._diskfile.manager
 
     def _init_checks(self):
+        self._iter_etag = None
         if self._fp is not None and self._fp.tell() == 0:
             self._started_at_0 = True
             if random.random() < self._etag_validate_frac:
