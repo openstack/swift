@@ -4539,12 +4539,13 @@ class DiskFileMixin(BaseDiskFileTestMixin):
         self.assertIn(df_data[:10], value)
         self.assertEqual(quarantine_msgs, [])
 
-    def test_disk_file_app_iter_ranges_w_skipped_etag_check(self):
+    def test_disk_file_app_iter_ranges_range_hashed_not_checked_ok_etag(self):
         df, df_data = self._create_test_file(b'012345678911234567892123456789')
         quarantine_msgs = []
         reader = df.reader(etag_validate_frac=0.5,
                            _quarantine_hook=quarantine_msgs.append)
-        # random.random() returns 0.0, then 0.9. Only range 1 is below 0.5
+        # random.random() returns 0.0, then 0.9. Only first range is hashed but
+        # not checked because range is not full object.
         with mock.patch('random.random', side_effect=[0.0, 0.9]):
             it = reader.app_iter_ranges([(0, 1), (0, len(df_data))],
                                         'plain/text',
@@ -4552,6 +4553,40 @@ class DiskFileMixin(BaseDiskFileTestMixin):
             value = b''.join(it)
         self.assertIn(df_data, value)
         self.assertEqual(quarantine_msgs, [])
+
+    def test_disk_file_app_iter_ranges_range_hashed_not_checked_bad_etag(self):
+        df, df_data = self._create_test_file(
+            b'012345678911234567892123456789', metadata={'ETag': 'bad'})
+        quarantine_msgs = []
+        reader = df.reader(etag_validate_frac=0.5,
+                           _quarantine_hook=quarantine_msgs.append)
+        # random.random() returns 0.0, then 0.9. Only first range is hashed but
+        # not checked because range is not full object.
+        with mock.patch('random.random', side_effect=[0.0, 0.9]):
+            it = reader.app_iter_ranges([(0, 1), (0, len(df_data))],
+                                        'plain/text',
+                                        '\r\n--someheader\r\n', len(df_data))
+            value = b''.join(it)
+        self.assertIn(df_data, value)
+        self.assertEqual(quarantine_msgs, [])
+
+    def test_disk_file_app_iter_ranges_range_hashed_and_checked_bad_etag(self):
+        df, df_data = self._create_test_file(
+            b'012345678911234567892123456789', metadata={'ETag': 'bad'})
+        quarantine_msgs = []
+        reader = df.reader(etag_validate_frac=0.5,
+                           _quarantine_hook=quarantine_msgs.append)
+        # random.random() returns 0.9, then 0.0. Only second range is hashed
+        # and checked because range is full object.
+        with mock.patch('random.random', side_effect=[0.9, 0.0]):
+            it = reader.app_iter_ranges([(0, 1), (0, len(df_data))],
+                                        'plain/text',
+                                        '\r\n--someheader\r\n', len(df_data))
+            value = b''.join(it)
+        self.assertIn(df_data, value)
+        self.assertEqual(quarantine_msgs,
+                         ["ETag bad and file's md5 %s do not match" %
+                          md5(df_data).hexdigest()])
 
     def test_disk_file_with_etag_validate_frac_checked(self):
         df, df_data = self._create_test_file(
