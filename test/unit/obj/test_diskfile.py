@@ -4539,6 +4539,48 @@ class DiskFileMixin(BaseDiskFileTestMixin):
         self.assertIn(df_data[:10], value)
         self.assertEqual(quarantine_msgs, [])
 
+    def test_disk_file_app_iter_ranges_w_skipped_etag_check(self):
+        df, df_data = self._create_test_file(b'012345678911234567892123456789')
+        quarantine_msgs = []
+        reader = df.reader(etag_validate_frac=0.5,
+                           _quarantine_hook=quarantine_msgs.append)
+        # random.random() returns 0.0, then 0.9. Only range 1 is below 0.5
+        with mock.patch('random.random', side_effect=[0.0, 0.9]):
+            it = reader.app_iter_ranges([(0, 1), (0, len(df_data))],
+                                        'plain/text',
+                                        '\r\n--someheader\r\n', len(df_data))
+            value = b''.join(it)
+        self.assertIn(df_data, value)
+        self.assertEqual(quarantine_msgs, [])
+
+    def test_disk_file_with_etag_validate_frac_checked(self):
+        df, df_data = self._create_test_file(
+            b'012345678911234567892123456789', metadata={'ETag': 'bad'})
+        quarantine_msgs = []
+        reader = df.reader(_quarantine_hook=quarantine_msgs.append,
+                           etag_validate_frac=0.5)
+        with mock.patch('swift.obj.diskfile.random.random',
+                        side_effect=[0]) as mock_random:
+            actual_data = b''.join(reader)
+            self.assertEqual(1, len(mock_random.call_args_list))
+            self.assertEqual(df_data, actual_data)
+            self.assertEqual(quarantine_msgs,
+                             ["ETag bad and file's md5 %s do not match" %
+                              md5(actual_data).hexdigest()])
+
+    def test_disk_file_with_etag_validate_frac_not_checked(self):
+        df, df_data = self._create_test_file(
+            b'012345678911234567892123456789', metadata={'ETag': 'bad'})
+        quarantine_msgs = []
+        reader = df.reader(_quarantine_hook=quarantine_msgs.append,
+                           etag_validate_frac=0.5)
+        with mock.patch('swift.obj.diskfile.random.random',
+                        side_effect=[1]) as mock_random:
+            actual_data = b''.join(reader)
+            self.assertEqual(1, len(mock_random.call_args_list))
+            self.assertEqual(df_data, actual_data)
+            self.assertEqual(quarantine_msgs, [])
+
     def test_disk_file_app_iter_ranges_edges(self):
         df, df_data = self._create_test_file(b'012345678911234567892123456789')
         quarantine_msgs = []
