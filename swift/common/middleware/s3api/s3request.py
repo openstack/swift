@@ -137,7 +137,11 @@ def _validate_checksum_header_cardinality(num_checksum_headers,
         raise InvalidRequest(msg)
 
 
-def _is_streaming(aws_sha256):
+def _is_unsigned_payload(aws_sha256):
+    return aws_sha256 == 'UNSIGNED-PAYLOAD'
+
+
+def _is_streaming_payload(aws_sha256):
     return aws_sha256 in (
         'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
         'STREAMING-AWS4-HMAC-SHA256-PAYLOAD',
@@ -145,6 +149,11 @@ def _is_streaming(aws_sha256):
         'STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD',
         'STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER',
     )
+
+
+def is_valid_sha256_hash(value):
+    return (len(value) == 64 and
+            all(c in '0123456789abcdef' for c in value.lower()))
 
 
 def _header_strip(value):
@@ -688,6 +697,20 @@ class SigV4Mixin(object):
     def _is_x_amz_content_sha256_required(self):
         return not self._is_query_auth
 
+    def validate_content_sha256(self, aws_sha256):
+        """Reject a malformed x_amz_content_sha256 value."""
+        if not (_is_unsigned_payload(aws_sha256)
+                or _is_streaming_payload(aws_sha256)
+                or is_valid_sha256_hash(aws_sha256)):
+            raise InvalidArgument(
+                'x-amz-content-sha256',
+                aws_sha256,
+                'x-amz-content-sha256 must be UNSIGNED-PAYLOAD, '
+                'STREAMING-UNSIGNED-PAYLOAD-TRAILER, '
+                'STREAMING-AWS4-HMAC-SHA256-PAYLOAD, '
+                'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER or '
+                'a valid sha256 value.')
+
     @property
     def signing_timestamp(self):
         """
@@ -1062,7 +1085,7 @@ class S3Request(swob.Request):
 
             checksum_hasher, checksum_header, checksum_trailer = \
                 self._validate_checksum_headers(verify_checksum)
-            if _is_streaming(aws_sha256):
+            if _is_streaming_payload(aws_sha256):
                 if checksum_trailer:
                     streaming_input = self._install_streaming_input_wrapper(
                         aws_sha256, checksum_trailer=checksum_trailer)
@@ -1226,6 +1249,10 @@ class S3Request(swob.Request):
     def _is_x_amz_content_sha256_required(self):
         return False
 
+    def validate_content_sha256(self, aws_sha256):
+        """SigV2 does not require a well-formed content SHA256 header."""
+        return
+
     def _parse_query_authentication(self):
         """
         Parse v2 authentication query args
@@ -1332,12 +1359,9 @@ class S3Request(swob.Request):
             else:
                 return
 
-        looks_like_sha256 = (
-            aws_sha256 and len(aws_sha256) == 64 and
-            all(c in '0123456789abcdef' for c in aws_sha256.lower()))
-        if aws_sha256 == 'UNSIGNED-PAYLOAD':
+        if _is_unsigned_payload(aws_sha256):
             pass
-        elif _is_streaming(aws_sha256):
+        elif _is_streaming_payload(aws_sha256):
             decoded_content_length = self.headers.get(
                 'x-amz-decoded-content-length')
             try:
@@ -1367,15 +1391,8 @@ class S3Request(swob.Request):
                     "Don't know how to validate %s streams"
                     % aws_sha256)
 
-        elif not looks_like_sha256 and self._is_x_amz_content_sha256_required:
-            raise InvalidArgument(
-                'x-amz-content-sha256',
-                aws_sha256,
-                'x-amz-content-sha256 must be UNSIGNED-PAYLOAD, '
-                'STREAMING-UNSIGNED-PAYLOAD-TRAILER, '
-                'STREAMING-AWS4-HMAC-SHA256-PAYLOAD, '
-                'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER or '
-                'a valid sha256 value.')
+        elif self._is_x_amz_content_sha256_required:
+            self.validate_content_sha256(aws_sha256)
 
         return aws_sha256
 

@@ -585,6 +585,26 @@ class InputErrorsMixin(object):
         self.assertIn('<S3ComputedContentSHA256>%s</S3ComputedContentSHA256>'
                       % sha_of_body, respbody)
 
+    def assertInvalidSHA256(self, resp, sha_in_headers):
+        respbody = resp.content
+        if not isinstance(respbody, str):
+            # A 200 answer can have a binary body
+            respbody = respbody.decode('utf8', 'replace')
+        self.assertEqual(
+            (resp.status_code, resp.reason),
+            (400, 'Bad Request'),
+            respbody)
+        self.assertIn('<Code>InvalidArgument</Code>', respbody)
+        self.assertIn('<Message>x-amz-content-sha256 must be '
+                      'UNSIGNED-PAYLOAD', respbody)
+        # There can be a whole list here, but Swift only supports these
+        # two at the moment
+        self.assertIn('or a valid sha256 value.</Message>', respbody)
+        self.assertIn('<ArgumentName>x-amz-content-sha256</ArgumentName>',
+                      respbody)
+        self.assertIn('<ArgumentValue>%s</ArgumentValue>' % sha_in_headers,
+                      respbody)
+
     def assertInvalidDigest(self, resp, md5_in_headers):
         respbody = resp.content
         if not isinstance(respbody, str):
@@ -1931,25 +1951,6 @@ class TestV4AuthHeaders(InputErrorsMixin, BaseS3TestCaseWithBucket):
         self.assertIn(b'<Message>Missing required header for this '
                       b'request: x-amz-content-sha256</Message>',
                       resp.content)
-
-    def assertInvalidSHA256(self, resp, sha_in_headers):
-        respbody = resp.content
-        if not isinstance(respbody, str):
-            respbody = respbody.decode('utf8')
-        self.assertEqual(
-            (resp.status_code, resp.reason),
-            (400, 'Bad Request'),
-            respbody)
-        self.assertIn('<Code>InvalidArgument</Code>', respbody)
-        self.assertIn('<Message>x-amz-content-sha256 must be '
-                      'UNSIGNED-PAYLOAD', respbody)
-        # There can be a whole list here, but Swift only supports these
-        # two at the moment
-        self.assertIn('or a valid sha256 value.</Message>', respbody)
-        self.assertIn('<ArgumentName>x-amz-content-sha256</ArgumentName>',
-                      respbody)
-        self.assertIn('<ArgumentValue>%s</ArgumentValue>' % sha_in_headers,
-                      respbody)
 
     def assertSignatureMismatch(self, resp, sts_first_line='AWS4-HMAC-SHA256'):
         respbody = resp.content
@@ -3989,6 +3990,36 @@ class TestV4AuthQuery(InputErrorsMixin,
                       NotV4AuthHeadersMixin,
                       BaseS3TestCaseWithBucket):
     session_cls = S3SessionV4Query
+
+    def test_get_object_invalid_sha(self):
+        obj_name = self.create_name('get-object')
+        resp = self.conn.make_request(
+            self.bucket_name,
+            obj_name,
+            method='PUT',
+            body=TEST_BODY,
+            headers={'x-amz-content-sha256': 'UNSIGNED-PAYLOAD'})
+        self.assertOK(resp)
+
+        resp = self.conn.make_request(
+            self.bucket_name,
+            obj_name,
+            headers={'x-amz-content-sha256': 'invalid'})
+        # AWS checks the format of a presigned request x-amz-content-sha256
+        # header only for GetObject
+        self.assertInvalidSHA256(resp, 'invalid')
+
+    def test_get_object_acl_invalid_sha(self):
+        obj_name = self.create_name('get-object-acl')
+        resp = self.conn.make_request(
+            self.bucket_name, obj_name, method='PUT', body=TEST_BODY,
+            headers={'x-amz-content-sha256': 'UNSIGNED-PAYLOAD'})
+        self.assertOK(resp)
+
+        resp = self.conn.make_request(
+            self.bucket_name, obj_name, query={'acl': ''},
+            headers={'x-amz-content-sha256': 'invalid'})
+        self.assertOK(resp, None)
 
 
 class TestV2AuthHeaders(InputErrorsMixin,

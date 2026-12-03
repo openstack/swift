@@ -104,6 +104,24 @@ class BaseS3ApiAcl(object):
         self.assertSetEqual(set((('HEAD', '/v1/AUTH_test/bucket/object'),)),
                             set(self.swift.calls))
 
+    def test_object_acl_GET_query_v4_accepts_malformed_payload_hash(self):
+        amz_date = self.get_v4_amz_date_header()
+        req = Request.blank(
+            '/bucket/object',
+            params={
+                'acl': '',
+                'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+                'X-Amz-Credential': 'test:tester/%s/us-east-1/s3/aws4_request'
+                                    % amz_date.split('T', 1)[0],
+                'X-Amz-Date': amz_date,
+                'X-Amz-Expires': '3600',
+                'X-Amz-SignedHeaders': 'host',
+                'X-Amz-Signature': 'hmac',
+            },
+            headers={'x-amz-content-sha256': 'invalid'})
+        status, _, body = self.call_s3api(req)
+        self.assertEqual(status.split()[0], '200')
+
 
 class TestS3ApiAclNoSetup(BaseS3ApiAcl, S3ApiTestCase):
 
