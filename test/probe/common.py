@@ -30,7 +30,7 @@ from http.client import HTTPConnection
 from urllib.parse import urlparse
 
 from swiftclient import get_auth, head_account, client
-from swift.common import internal_client, direct_client, utils
+from swift.common import internal_client, direct_client, manager, utils
 from swift.common.direct_client import DirectClientException
 from swift.common.ring import Ring
 from swift.common.utils import hash_path, md5, \
@@ -396,6 +396,10 @@ class ProbeTest(unittest.TestCase):
                 self.configs['proxy-server'] = conf
 
     def setUp(self):
+        # Do not wait 3 seconds on each server start due to warnings
+        patcher = mock.patch.object(manager, 'WARNING_WAIT', 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # previous test may have left DatabaseBroker instances in garbage with
         # open connections to db files which will prevent unmounting devices in
         # resetswift, so collect garbage now
