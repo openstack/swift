@@ -48,3 +48,4 @@ if __version__ is None:
 import warnings
 
 warnings.filterwarnings('ignore', message='\nEventlet is deprecated\\.')
+warnings.filterwarnings('ignore', module='dns', message='DSA is deprecated')

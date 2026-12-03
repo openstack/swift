@@ -396,8 +396,8 @@ class ProbeTest(unittest.TestCase):
                 self.configs['proxy-server'] = conf
 
     def setUp(self):
-        # Do not wait 3 seconds on each server start due to warnings
-        patcher = mock.patch.object(manager, 'WARNING_WAIT', 0)
+        # Poll once for a failed start, but do not wait 3 s for warnings
+        patcher = mock.patch.object(manager, 'WARNING_WAIT', 0.01)
         patcher.start()
         self.addCleanup(patcher.stop)
         # previous test may have left DatabaseBroker instances in garbage with
