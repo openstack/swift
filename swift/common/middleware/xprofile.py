@@ -154,8 +154,12 @@ class ProfileMiddleware(object):
         # Notes: this effort may fail due to permission denied.
         # it is better to be created and authorized to current
         # user in advance.
-        if not os.path.exists(dirname):
-            os.makedirs(dirname)
+        # exist_ok=True also tolerates the directory being created by
+        # another concurrent construction of the middleware (two
+        # services starting at once, or the unit test workers of a
+        # parallel run) between the os.path.exists() check and the
+        # os.makedirs() call.
+        os.makedirs(dirname, exist_ok=True)
         self.dump_interval = float(conf.get('dump_interval', 5.0))
         self.dump_timestamp = config_true_value(conf.get(
             'dump_timestamp', 'no'))

@@ -18,6 +18,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from io import BytesIO
 
@@ -107,6 +108,31 @@ class TestProfileMiddleware(unittest.TestCase):
     def start_response(self, status, headers):
         self.got_statuses = [status]
         self.headers = headers
+
+    def test_profile_dir_creation_race_tolerated(self):
+        # Two concurrent constructions of the middleware (two services
+        # starting at once on the same host, or the unit test workers
+        # of a parallel run, which all build the middleware with the
+        # default /tmp/log/swift/profile prefix) can both pass the
+        # os.path.exists() check before either of them created the
+        # directory: the loser used to crash with a FileExistsError.
+        # Pretend that os.path.exists() does not see the directory that
+        # setUp() created, and check that the construction survives the
+        # directory being created in that window.
+        log_filename_prefix = os.path.join(
+            self.tempdir,
+            'log/swift/profile/default.profile')
+        dirname = os.path.dirname(log_filename_prefix)
+        real_exists = os.path.exists
+
+        def lying_exists(path):
+            if path == dirname:
+                return False
+            return real_exists(path)
+
+        with mock.patch('os.path.exists', side_effect=lying_exists):
+            ProfileMiddleware(FakeApp, {
+                'log_filename_prefix': log_filename_prefix})
 
     def test_combine_body_qs(self):
         body = (b"profile=all&sort=time&limit=-1&fulldirs=1"
