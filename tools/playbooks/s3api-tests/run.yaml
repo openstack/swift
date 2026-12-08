@@ -20,4 +20,4 @@
       include_role:
         name: tox
       vars:
-        tox_envlist: s3api
+        tox_envlist: s3api-py39

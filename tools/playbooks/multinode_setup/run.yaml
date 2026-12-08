@@ -49,10 +49,20 @@
         chdir: '{{ zuul.project.src_dir }}'
       when: '"{{ previous_swift_version | default("latest") }}" in ["wallaby-eom", "xena-eom", "yoga-eom", "zed-eom", "2023.1-eom", "2023.2-eol"]'
 
+    - name: Set constraints for old stable branches
+      set_fact:
+        constraints_release: yoga
+      when: previous_swift_version | default("latest") in ["wallaby-eom", "xena-eom", "yoga-eom"]
+
+    - name: Set constraints for Zed and later
+      set_fact:
+        constraints_release: "2025.1"
+      when: previous_swift_version | default("latest") not in ["wallaby-eom", "xena-eom", "yoga-eom"]
+
     - name: Run func tests with tempauth users
       include_role:
         name: tox
       vars:
         tox_environment:
-          TOX_CONSTRAINTS_FILE: https://releases.openstack.org/constraints/upper/yoga
+          TOX_CONSTRAINTS_FILE: https://releases.openstack.org/constraints/upper/{{ constraints_release }}
           SWIFT_TEST_CONFIG_FILE: /home/{{ ansible_user }}/test.conf
