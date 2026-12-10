@@ -31,10 +31,13 @@ from swiftclient import client
 from swiftclient.exceptions import ClientException
 
 from configparser import ConfigParser
-from swift.common import direct_client, manager
+from swift.common import concurrency, direct_client, manager
 from swift.common.manager import Manager, Server
 from swift.common.swob import normalize_etag
+from swift.common.utils import quorum_size, Timestamp
 from swift.common.utils import readconf
+from swift.proxy.controllers import base as proxy_base
+from swift.proxy.controllers.obj import num_container_updates
 from test.probe.common import kill_nonprimary_server, \
     kill_server, ReplProbeTest, start_server, ECProbeTest
 
@@ -131,6 +134,157 @@ class TestObjectAsyncUpdate(ReplProbeTest):
             objs = [o['name'] for o in direct_client.direct_get_container(
                     cnode, cpart, self.account, container)[1]]
             self.assertIn(obj, objs)
+
+
+class TestObjectAsyncUpdateEC(ECProbeTest):
+
+    def test_DELETE_success_without_container_update(self):
+        cpart, cnodes = self.container_ring.get_nodes(self.account, 'c1')
+        client.put_container(self.url, self.token, 'c1',
+                             headers={'X-Storage-Policy':
+                                      self.policy.name})
+        client.put_object(self.url, self.token, 'c1', 'o1', contents='stuff')
+        opart, onodes = self.object_ring.get_nodes(self.account, 'c1', 'o1')
+
+        # the proxy uses the PUT quorum (5 of 6 for EC 4+2) to choose the
+        # number of requests with the container update (3 of 6 for EC 4+2)
+        num_updates = num_container_updates(
+            len(cnodes), quorum_size(len(cnodes)), len(onodes),
+            self.policy.quorum)
+
+        # delete the object through a proxy in this process, and fail only the
+        # 3 of 6 requests (EC 4+2) that carry the container update
+        real_http_connect = proxy_base.http_connect
+
+        def fail_container_updates(ip, port, device, partition, method,
+                                   path, headers=None, **kwargs):
+            if method == 'DELETE' and 'X-Container-Partition' in headers:
+                # yield first, so that the other requests get their primaries
+                concurrency.sleep(0.1)
+                raise Exception('injected connection failure')
+            return real_http_connect(ip, port, device, partition, method,
+                                     path, headers=headers, **kwargs)
+
+        int_client = self.make_internal_client()
+        path = int_client.make_path(self.account, 'c1', 'o1')
+        with mock.patch.object(proxy_base, 'http_connect',
+                               fail_container_updates):
+            resp = int_client.make_request('DELETE', path, {}, (2, 4, 5))
+            # keep the patch while the failed requests try the other nodes
+            concurrency.sleep(2)
+
+        # the client gets a successful response for the DELETE
+        self.assertEqual(204, resp.status_int)
+
+        # GET finds no object
+        with self.assertRaises(ClientException) as cm:
+            client.get_object(self.url, self.token, 'c1', 'o1')
+        self.assertEqual(404, cm.exception.http_status)
+
+        # the requests without the container update wrote tombstones
+        tombstones = []
+        for onode in onodes:
+            try:
+                direct_client.direct_head_object(
+                    onode, opart, self.account, 'c1', 'o1', headers={
+                        'X-Backend-Storage-Policy-Index': int(self.policy)})
+            except direct_client.DirectClientException as err:
+                if 'X-Backend-Timestamp' in err.http_headers:
+                    tombstones.append(onode)
+        self.assertEqual(len(onodes) - num_updates, len(tombstones))
+
+        # no container replica got the update, object is still listed
+        for cnode in cnodes:
+            listing = direct_client.direct_get_container(
+                cnode, cpart, self.account, 'c1')[1]
+            self.assertEqual(['o1'], [item['name'] for item in listing])
+
+        # no async pending exists, so the object-updaters change nothing
+        Manager(['object-updater']).once()
+        listing = client.get_container(self.url, self.token, 'c1')[1]
+        self.assertEqual(['o1'], [item['name'] for item in listing])
+
+    def test_expirer_DELETE_success_without_container_update(self):
+        cpart, cnodes = self.container_ring.get_nodes(self.account, 'c1')
+        client.put_container(self.url, self.token, 'c1',
+                             headers={'X-Storage-Policy':
+                                      self.policy.name})
+        delete_at = int(time.time()) + 2
+        client.put_object(self.url, self.token, 'c1', 'o1', contents='stuff',
+                          headers={'X-Delete-At': str(delete_at)})
+        opart, onodes = self.object_ring.get_nodes(self.account, 'c1', 'o1')
+        num_updates = num_container_updates(
+            len(cnodes), quorum_size(len(cnodes)), len(onodes),
+            self.policy.quorum)
+
+        # remove the object from the first node, as from a node that the PUT
+        # missed. A successful PUT can miss only 1 of 6 nodes (EC 4+2).
+        num_missed = len(onodes) - self.policy.quorum
+        for onode in onodes[:num_missed]:
+            shutil.rmtree(self.storage_dir(onode, part=opart))
+
+        # the next 2 of 6 nodes (EC 4+2) are down for the DELETE
+        down = [(n['ip'], n['port'], n['device'])
+                for n in onodes[num_missed:num_updates]]
+        real_http_connect = proxy_base.http_connect
+
+        def fail_down_nodes(ip, port, device, partition, method, path,
+                            headers=None, **kwargs):
+            if (ip, port, device) in down:
+                # yield first, so that the other requests get their primaries
+                concurrency.sleep(0.1)
+                raise Exception('injected connection failure')
+            return real_http_connect(ip, port, device, partition, method,
+                                     path, headers=headers, **kwargs)
+
+        # wait until X-Delete-At has passed, as the expirer does
+        time.sleep(delete_at - time.time() + 0.5)
+
+        # send the DELETE of the object expirer through a proxy in this
+        # process. Without the shuffle, the requests with the container
+        # update go to the first nodes. The requests to the down nodes go to
+        # handoff nodes, which have no object either.
+        timestamp = Timestamp(delete_at).normal
+        int_client = self.make_internal_client()
+        path = int_client.make_path(self.account, 'c1', 'o1')
+        headers = {'X-Timestamp': timestamp, 'X-If-Delete-At': timestamp,
+                   'X-Backend-Clean-Expiring-Object-Queue': 'no'}
+        with mock.patch('swift.proxy.server.shuffle'), \
+                mock.patch.object(proxy_base, 'http_connect', fail_down_nodes):
+            resp = int_client.make_request('DELETE', path, headers, (2, 4, 5))
+
+        # the expirer accepts this response and removes its queue entry
+        self.assertEqual(204, resp.status_int)
+
+        # the down nodes keep their expired fragments, and the other nodes
+        # with the object wrote tombstones
+        tombstones = []
+        fragments = []
+        for onode in onodes:
+            try:
+                direct_client.direct_head_object(
+                    onode, opart, self.account, 'c1', 'o1', headers={
+                        'X-Backend-Storage-Policy-Index': int(self.policy)})
+            except direct_client.DirectClientException as err:
+                # an expired fragment also answers 404 with its timestamp
+                backend_ts = err.http_headers.get('X-Backend-Timestamp')
+                if backend_ts == Timestamp(delete_at).internal:
+                    tombstones.append(onode)
+                elif backend_ts:
+                    fragments.append(onode)
+        self.assertEqual(onodes[num_updates:], tombstones)
+        self.assertEqual(onodes[num_missed:num_updates], fragments)
+
+        # no container replica got the update, object is still listed
+        for cnode in cnodes:
+            listing = direct_client.direct_get_container(
+                cnode, cpart, self.account, 'c1')[1]
+            self.assertEqual(['o1'], [item['name'] for item in listing])
+
+        # no async pending exists, so the object-updaters change nothing
+        Manager(['object-updater']).once()
+        listing = client.get_container(self.url, self.token, 'c1')[1]
+        self.assertEqual(['o1'], [item['name'] for item in listing])
 
 
 class TestUpdateOverrides(ReplProbeTest):
