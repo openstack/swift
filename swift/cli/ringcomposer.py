@@ -38,12 +38,14 @@ builder file. The command takes the form::
 
     swift-ring-composer <composite builder file> compose <builder1> \\
     <builder2> [<builder3> .. <builderN>] --output <composite ring file> \\
-    [--force]
+    [--force] [--format-version VERSION]
 
 There may look like there is a lot going on there but it's actually quite
 simple. The ``compose`` command takes in the list of builders to stitch
 together and the filename for the composite ring file via the ``--output``
 option. The ``--force`` option overrides checks on the ring composition.
+The output uses the v1 ring format by default. Use ``--format-version 2``
+to write a ring with 4-byte device IDs.
 
 To change ring devices, first add or remove devices from the component ring
 builders and then use the ``compose`` sub-command to create a new composite
@@ -71,6 +73,7 @@ import os
 import sys
 
 from swift.common.ring.composite_builder import CompositeRingBuilder
+from swift.common.ring.ring import DEFAULT_RING_FORMAT_VERSION, RING_CODECS
 
 EXIT_SUCCESS = 0
 EXIT_ERROR = 2
@@ -111,7 +114,7 @@ def compose(composite_builder, args):
             'An error occurred while composing the ring.', err)
         return EXIT_ERROR
     try:
-        ring_data.save(args.output)
+        ring_data.save(args.output, format_version=args.format_version)
     except Exception as err:
         _print_err(
             'An error occurred while writing the composite ring file.', err)
@@ -149,8 +152,8 @@ def main(arguments=None):
     compose_parser = subparsers.add_parser(
         'compose', help='compose composite ring',
         usage='%(prog)s [-h] '
-              '[builder_file builder_file [builder_file ...] '
-              '--output ring_file [--force]')
+              '[builder_file builder_file [builder_file ...]] '
+              '--output ring_file [--force] [--format-version VERSION]')
     bf_help = ('Paths to component ring builder files to include in composite '
                'ring')
     compose_parser.add_argument('builder_files', metavar='builder_file',
@@ -160,6 +163,10 @@ def main(arguments=None):
     compose_parser.add_argument(
         '--force', action='store_true',
         help='Force new composite ring file to be written')
+    compose_parser.add_argument(
+        '--format-version', type=int, choices=RING_CODECS,
+        default=DEFAULT_RING_FORMAT_VERSION,
+        help='Output ring format version (defaults to %(default)s)')
     compose_parser.set_defaults(func=compose)
 
     _print_to_stderr(WARNING)
