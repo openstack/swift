@@ -70,8 +70,7 @@ from swift.common.swob import Range, bytes_to_wsgi, normalize_etag, \
     wsgi_quote, wsgi_to_str, parse_date_header
 from swift.common.utils import json, public, reiterate, md5, serialize_header
 from swift.common.utils.timestamp import Timestamp, NormalTimestamp
-from swift.common.request_helpers import get_container_update_override_key, \
-    get_param
+from swift.common.request_helpers import get_container_update_override_key
 
 from urllib.parse import quote, urlparse
 
@@ -202,7 +201,7 @@ class PartController(Controller):
 
         part_number = req.validate_part_number()
 
-        upload_id = get_param(req, 'uploadId')
+        upload_id = _validated_utf8_param(req, 'uploadId')
         _get_upload_info(req, self.app, upload_id)
 
         req.container_name += MULTIUPLOAD_SUFFIX
@@ -249,6 +248,18 @@ class PartController(Controller):
         return resp
 
 
+def _validated_utf8_param(req, name, default=None):
+    """
+    Return a request parameter or raise an S3 InvalidArgument error.
+    """
+    value = wsgi_to_str(req.params.get(name, default))
+    if value is None:
+        return None
+    if value and not constraints.check_utf8(value):
+        raise InvalidArgument(name, wsgi_quote(req.params[name]))
+    return value
+
+
 class UploadsController(Controller):
     """
     Handles the following APIs:
@@ -260,17 +271,6 @@ class UploadsController(Controller):
     """
     acl_handler = UploadsAclHandler
     resource_type = 'UPLOADS'
-
-    def _validated_utf8_param(self, req, name, default=None):
-        """
-        Return a request parameter or raise an S3 InvalidArgument error.
-        """
-        value = wsgi_to_str(req.params.get(name, default))
-        if value is None:
-            return None
-        if value and not constraints.check_utf8(value):
-            raise InvalidArgument(name, wsgi_quote(req.params[name]))
-        return value
 
     @public
     @bucket_operation(err_resp=InvalidRequest,
@@ -315,15 +315,15 @@ class UploadsController(Controller):
                     non_delimited_uploads.append(upload)
             return non_delimited_uploads, sorted(common_prefixes)
 
-        encoding_type = self._validated_utf8_param(req, 'encoding-type')
+        encoding_type = _validated_utf8_param(req, 'encoding-type')
         if encoding_type is not None and encoding_type != 'url':
             err_msg = 'Invalid Encoding Method specified in Request'
             raise InvalidArgument('encoding-type', encoding_type, err_msg)
 
-        keymarker = self._validated_utf8_param(req, 'key-marker', '')
-        uploadid = self._validated_utf8_param(req, 'upload-id-marker', '')
-        prefix = self._validated_utf8_param(req, 'prefix', '')
-        delimiter = self._validated_utf8_param(req, 'delimiter')
+        keymarker = _validated_utf8_param(req, 'key-marker', '')
+        uploadid = _validated_utf8_param(req, 'upload-id-marker', '')
+        prefix = _validated_utf8_param(req, 'prefix', '')
+        delimiter = _validated_utf8_param(req, 'delimiter')
         maxuploads = req.get_validated_param(
             'max-uploads', DEFAULT_MAX_UPLOADS, DEFAULT_MAX_UPLOADS)
 
@@ -518,12 +518,12 @@ class UploadController(Controller):
             except ValueError:
                 return False
 
-        encoding_type = get_param(req, 'encoding-type')
+        encoding_type = _validated_utf8_param(req, 'encoding-type')
         if encoding_type is not None and encoding_type != 'url':
             err_msg = 'Invalid Encoding Method specified in Request'
             raise InvalidArgument('encoding-type', encoding_type, err_msg)
 
-        upload_id = get_param(req, 'uploadId')
+        upload_id = _validated_utf8_param(req, 'uploadId')
         _get_upload_info(req, self.app, upload_id)
 
         maxparts = req.get_validated_param(
@@ -595,7 +595,7 @@ class UploadController(Controller):
         SubElement(result_elem, 'MaxParts').text = str(maxparts)
         if 'encoding-type' in req.params:
             SubElement(result_elem, 'EncodingType').text = \
-                get_param(req, 'encoding-type')
+                _validated_utf8_param(req, 'encoding-type')
         SubElement(result_elem, 'IsTruncated').text = \
             'true' if truncated else 'false'
 
@@ -618,7 +618,7 @@ class UploadController(Controller):
         """
         Handles Abort Multipart Upload.
         """
-        upload_id = get_param(req, 'uploadId')
+        upload_id = _validated_utf8_param(req, 'uploadId')
         _get_upload_info(req, self.app, upload_id)
 
         # First check to see if this multi-part upload was already
@@ -662,7 +662,7 @@ class UploadController(Controller):
         """
         Handles Complete Multipart Upload.
         """
-        upload_id = get_param(req, 'uploadId')
+        upload_id = _validated_utf8_param(req, 'uploadId')
         # Check for conditional requests before getting upload info so the
         # headers can't bleed into the HEAD
         if req.headers.get('If-None-Match', '*') != '*' or any(

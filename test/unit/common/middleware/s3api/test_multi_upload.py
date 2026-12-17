@@ -329,6 +329,29 @@ class BaseS3ApiMultiUpload(object):
         self._assert_invalid_utf8_list_multipart_upload_param(
             'delimiter=\x98', 'delimiter')
 
+    def _assert_invalid_utf8_object_param(self, method, path, argument_name):
+        req = Request.blank(path, environ={'REQUEST_METHOD': method},
+                            headers={'Authorization': 'AWS test:tester:hmac',
+                                     'Date': self.get_date_header()})
+        status, _headers, body = self.call_s3api(req)
+        self.assertEqual('400 Bad Request', status)
+        elem = fromstring(body, 'Error')
+        self.assertEqual('InvalidArgument', elem.find('./Code').text)
+        self.assertEqual(argument_name, elem.find('./ArgumentName').text)
+        self.assertEqual('%98', elem.find('./ArgumentValue').text)
+
+    def test_object_multipart_invalid_utf8_upload_id(self):
+        for method in ('GET', 'POST', 'DELETE'):
+            self._assert_invalid_utf8_object_param(
+                method, '/bucket/object?uploadId=\x98', 'uploadId')
+        self._assert_invalid_utf8_object_param(
+            'PUT', '/bucket/object?partNumber=1&uploadId=\x98', 'uploadId')
+
+    def test_object_list_parts_invalid_utf8_encoding_type(self):
+        self._assert_invalid_utf8_object_param(
+            'GET', '/bucket/object?uploadId=X&encoding-type=\x98',
+            'encoding-type')
+
     def test_bucket_multipart_uploads_GET_maxuploads(self):
         query = 'max-uploads=2'
         status, headers, body = \
