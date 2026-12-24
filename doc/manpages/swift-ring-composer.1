@@ -30,8 +30,12 @@ show this help message and exit
 .SS "\fBshow\fR [-h]"
 show composite ring builder metadata
 .TP
-.SS "\fBcompose\fR [-h] [<builder_file> <builder_file> [<builder_file> ...] --output <ring_file> [--force]"
+.SS "\fBcompose\fR [-h] [<builder_file> <builder_file> [<builder_file> ...]] --output <ring_file> [--force] [--format-version VERSION]"
 compose composite ring
+.TP
+\fB\-\-format-version\fR VERSION
+Set the output ring format version. The default is 1.
+Use 2 to write a ring with 4-byte device IDs.
 .PP
 .SH DOCUMENTATION
 .LP

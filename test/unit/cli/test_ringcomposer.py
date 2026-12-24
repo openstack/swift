@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from swift.cli import ringcomposer
+from swift.common.ring import RingBuilder, RingData
 from test.unit import write_stub_builder
 
 
@@ -84,6 +85,34 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(0, exit_code)
         self.assertTrue(os.path.exists(self.composite_builder_file))
         self.assertTrue(os.path.exists(self.composite_ring_file))
+        ring_data = RingData.load(self.composite_ring_file)
+        self.assertEqual(1, ring_data.format_version)
+
+    def test_compose_v2_with_wide_device_ids(self):
+        builder_files = []
+        for region in (1, 2):
+            builder = RingBuilder(4, 1, 1)
+            builder.add_dev({
+                'id': 33000, 'weight': 100, 'region': region, 'zone': 1,
+                'ip': '192.0.2.%d' % region, 'port': 6200, 'device': 'sdb',
+            })
+            builder.rebalance(seed=1)
+            builder_file = os.path.join(self.tmpdir, '%d.builder' % region)
+            builder.save(builder_file)
+            builder_files.append(builder_file)
+
+        args = ('', self.composite_builder_file, 'compose', *builder_files,
+                '--output', self.composite_ring_file, '--format-version', '2')
+        exit_code, stdout, stderr = self._run_composer(args)
+        self.assertEqual(0, exit_code, stderr)
+        ring_data = RingData.load(self.composite_ring_file)
+        self.assertEqual(2, ring_data.format_version)
+        self.assertEqual(4, ring_data.dev_id_bytes)
+        # The second component's IDs are offset by the first device list.
+        assignments = ring_data.to_dict()['replica2part2dev_id']
+        self.assertEqual({33000, 66001}, {
+            device_id for replica in assignments for device_id in replica
+        })
 
     def test_compose_existing(self):
         b1, b1_file = write_stub_builder(self.tmpdir, 1)
