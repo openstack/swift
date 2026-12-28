@@ -3022,6 +3022,14 @@ class TestRebalanceCommand(unittest.TestCase, RunSwiftRingBuilderMixin):
         # NB: getLogger(name) always returns the same object
         rb_logger = logging.getLogger("swift.ring.builder")
         try:
+            # The ambient state is not ours to assume: with some test
+            # runners (e.g. stestr's dynamic scheduler forks its workers
+            # from a parent process whose CLI framework left the root
+            # logger at DEBUG) the effective level of this logger may
+            # already be DEBUG before this test runs anything. Reset the
+            # logger to a known level so that the assertions below test
+            # the --debug flag of the rebalance command.
+            rb_logger.setLevel(logging.INFO)
             self.assertNotEqual(rb_logger.getEffectiveLevel(), logging.DEBUG)
 
             self.run_srb("create", 8, 3, 1)
