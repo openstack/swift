@@ -350,7 +350,6 @@ class BucketController(Controller):
         if fetch_owner or listing_type != 'version-2':
             owner = SubElement(contents, 'Owner')
             SubElement(owner, 'ID').text = req.user_id
-            SubElement(owner, 'DisplayName').text = req.user_id
         if contents.tag != 'DeleteMarker':
             SubElement(contents, 'StorageClass').text = 'STANDARD'
 

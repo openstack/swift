@@ -550,6 +550,8 @@ class TestS3ApiBucketNoACL(BaseS3ApiBucket, S3ApiTestCase):
 
         items = []
         for o in objects:
+            self.assertEqual(o.find('./Owner/ID').text, 'test:tester')
+            self.assertIsNone(o.find('./Owner/DisplayName'))
             items.append((o.find('./Key').text, o.find('./ETag').text))
             self.assertEqual('2011-01-05T02:19:15.000Z',
                              o.find('./LastModified').text)
@@ -1105,7 +1107,8 @@ class TestS3ApiBucketNoACL(BaseS3ApiBucket, S3ApiTestCase):
 
         objects = elem.iterchildren('Contents')
         for o in objects:
-            self.assertIsNotNone(o.find('./Owner'))
+            self.assertEqual(o.find('./Owner/ID').text, 'test:tester')
+            self.assertIsNone(o.find('./Owner/DisplayName'))
 
     def test_bucket_GET_with_versions_versioning_not_configured(self):
         for obj in self.objects:
@@ -1149,9 +1152,7 @@ class TestS3ApiBucketNoACL(BaseS3ApiBucket, S3ApiTestCase):
                          [str(v[3]) for v in objects])
         self.assertEqual([v.find('./Owner/ID').text for v in versions],
                          ['test:tester' for v in objects])
-        self.assertEqual([v.find('./Owner/DisplayName').text
-                          for v in versions],
-                         ['test:tester' for v in objects])
+        self.assertEqual(elem.findall('./Version/Owner/DisplayName'), [])
         self.assertEqual([v.find('./StorageClass').text for v in versions],
                          ['STANDARD' for v in objects])
 
