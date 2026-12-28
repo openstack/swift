@@ -994,8 +994,10 @@ def memcached_timing_stats(**dec_kwargs):
         def _timing_stats(cache, *args, **kwargs):
             start_time = time.time()
             result = func(cache, *args, **kwargs)
-            cache.logger.timing_since(
-                'memcached.' + method + '.timing', start_time, **dec_kwargs)
+            timing_since = getattr(cache.logger, 'timing_since', None)
+            if timing_since is not None:
+                timing_since('memcached.' + method + '.timing', start_time,
+                             **dec_kwargs)
             return result
 
         return _timing_stats

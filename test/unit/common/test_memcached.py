@@ -254,6 +254,49 @@ class TestMemcached(unittest.TestCase):
         client = memcached.MemcacheRing([server_socket], logger=self.logger)
         self.assertIs(client.logger, self.logger)
 
+    def test_with_default_logger(self):
+        server = '1.2.3.4:11211'
+        client = memcached.MemcacheRing([server])
+        conn = MockMemcached()
+        client._client_cache[server] = MockedMemcachePool([(conn, conn)] * 2)
+
+        client.set('test', [1, 2, 3])
+        self.assertEqual(client.get('test'), [1, 2, 3])
+
+    def test_with_default_logger_timeout(self):
+        server = '1.2.3.4:11211'
+        client = memcached.MemcacheRing([server], io_timeout=0.01)
+        conn = MockMemcached()
+        client._client_cache[server] = MockedMemcachePool([(conn, conn)] * 2)
+
+        def handle_set(key, flags, exptime, num_bytes, noreply=b''):
+            sleep(0.02)
+
+        with patch('time.time') as mock_time:
+            mock_time.side_effect = itertools.count(4000.99, 1.0)
+            with mock.patch.object(conn, 'handle_set', handle_set):
+                client.set('test', [1, 2, 3])
+
+    def test_with_default_logger_connection_error(self):
+        server = '1.2.3.4:11211'
+        client = memcached.MemcacheRing([server])
+        conn = ExplodingMockMemcached()
+        client._client_cache[server] = MockedMemcachePool([(conn, conn)] * 2)
+
+        client.set('test', [1, 2, 3])
+
+    def test_with_default_logger_other_error(self):
+        server = '1.2.3.4:11211'
+        client = memcached.MemcacheRing([server])
+        conn = MockMemcached()
+        client._client_cache[server] = MockedMemcachePool([(conn, conn)] * 2)
+
+        def handle_set(key, flags, exptime, num_bytes, noreply=b''):
+            raise Exception('set failed')
+
+        with mock.patch.object(conn, 'handle_set', handle_set):
+            client.set('test', [1, 2, 3])
+
     def test_tls_context_kwarg(self):
         with patch('swift.common.memcached.socket.socket'):
             server = '%s:%s' % ('[::1]', 11211)
