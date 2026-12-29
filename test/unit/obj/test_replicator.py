@@ -2424,7 +2424,9 @@ class TestObjectReplicator(BaseUnitTestCase):
             '<f+++++++++ suf/hash3/1637954870.98055.meta',
             'Oh no, some error!',
         ])
-        expected_start = "Bad rsync return code: 5 <- ['rsync', '--recursive'"
+        expected_start = ("Bad rsync return code talking to "
+                          "192.168.50.30::object/d8/objects/241: "
+                          "5 <- ['rsync', '--recursive'")
         self.assertEqual(error_lines[5][:len(expected_start)], expected_start,
                          'Expected %r to start with %r' % (error_lines[5],
                                                            expected_start))
@@ -2460,13 +2462,30 @@ class TestObjectReplicator(BaseUnitTestCase):
                 '192.168.50.30::object/d8/objects/241']))
         error_lines = self.logger.get_lines_for_level('error')
         self.assertEqual(error_lines[0], 'Oh no, some error!')
-        expected_start = "Bad rsync return code: 5 <- ['rsync', '--recursive'"
+        expected_start = ("Bad rsync return code talking to "
+                          "192.168.50.30::object/d8/objects/241: "
+                          "5 <- ['rsync', '--recursive'")
         self.assertEqual(error_lines[1][:len(expected_start)], expected_start,
                          'Expected %r to start with %r' % (error_lines[1],
                                                            expected_start))
         self.assertFalse(error_lines[2:])
         self.assertFalse(self.logger.get_lines_for_level('info'))
         self.assertFalse(self.logger.get_lines_for_level('debug'))
+
+    def test_rsync_failure_logging_truncated(self):
+        self.replicator.rsync_error_log_line_length = 100
+        dest = '192.168.50.30::object/d8/objects/241'
+        args = ['rsync', '--recursive'] + [
+            '/srv/node/d1/objects/241/%03x' % i for i in range(100)] + [dest]
+        with mock.patch('swift.obj.replicator.subprocess.Popen') as mock_popen:
+            mock_popen.return_value.stdout = io.BytesIO(b'')
+            mock_popen.return_value.wait.return_value = 5
+            self.assertEqual(5, self.replicator._rsync(args))
+        self.assertEqual(
+            [("Bad rsync return code talking to %s: 5 <- %s" % (
+                dest, args))[:100]],
+            self.logger.get_lines_for_level('error'))
+        self.assertIn(dest, self.logger.get_lines_for_level('error')[0])
 
     def test_rsync_success_logging(self):
         with mock.patch(
@@ -2614,7 +2633,7 @@ class TestObjectReplicator(BaseUnitTestCase):
                         mock_http_connect(200)), \
                 mock.patch.object(self.replicator, 'rsync_timeout', 0.01), \
                 mock.patch('eventlet.green.subprocess.Popen', new_mock):
-            self.replicator.rsync_error_log_line_length = 40
+            self.replicator.rsync_error_log_line_length = 80
             self.replicator.run_once()
         for proc in mock_procs:
             self.assertEqual(proc._calls, [
@@ -2625,8 +2644,11 @@ class TestObjectReplicator(BaseUnitTestCase):
         self.assertEqual(len(mock_procs), 2)
         error_lines = self.replicator.logger.get_lines_for_level('error')
         # verify logs are truncated to rsync_error_log_line_length
-        self.assertEqual(["Killing long-running rsync after 0s: ['r"] * 2,
-                         error_lines)
+        self.assertEqual(
+            [("Killing long-running rsync to %s::object/sda/objects/0 "
+              "after 0s: ['rsync', '--recursive'" % ip)[:80]
+             for ip in ('127.0.0.1', '127.0.0.2')],
+            sorted(error_lines))
 
     def test_replicate_rsync_timeout_wedged(self):
         cur_part = '0'

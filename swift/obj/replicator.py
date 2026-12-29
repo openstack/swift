@@ -389,8 +389,8 @@ class ObjectReplicator(Daemon):
         except Timeout:
             self.logger.error(
                 self._limit_rsync_log(
-                    "Killing long-running rsync after %ds: %s" % (
-                        self.rsync_timeout, str(args))))
+                    "Killing long-running rsync to %s after %ds: %s" % (
+                        args[-1], self.rsync_timeout, str(args))))
             if proc:
                 proc.kill()
                 try:
@@ -421,8 +421,9 @@ class ObjectReplicator(Daemon):
         if ret_val:
             self.logger.error(
                 self._limit_rsync_log(
-                    'Bad rsync return code: %(ret)d <- %(args)s' %
-                    {'args': str(args), 'ret': ret_val}))
+                    'Bad rsync return code talking to %(dst)s: '
+                    '%(ret)d <- %(args)s' %
+                    {'dst': args[-1], 'args': str(args), 'ret': ret_val}))
         else:
             log_method = self.logger.info if results else self.logger.debug
             log_method(
