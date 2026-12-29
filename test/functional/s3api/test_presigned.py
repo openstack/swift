@@ -98,8 +98,7 @@ class TestS3ApiPresignedUrls(S3ApiBase):
             self.assertEqual(o.find('Size').text, '0')
             self.assertIsNotNone(o.find('StorageClass').text is not None)
             self.assertEqual(o.find('Owner/ID').text, self.conn.user_id)
-            self.assertEqual(o.find('Owner/DisplayName').text,
-                             self.conn.user_id)
+            self.assertIsNone(o.find('Owner/DisplayName'))
         # DELETE Bucket
         for obj in req_objects:
             self.conn.make_request('DELETE', bucket, obj)

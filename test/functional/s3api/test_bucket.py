@@ -46,13 +46,11 @@ class TestS3ApiBucket(S3ApiBaseBoto3):
             self.assertEqual(obj['StorageClass'], 'STANDARD')
             if not expect_owner:
                 self.assertNotIn('Owner', obj)
-            elif tf.cluster_info['s3api'].get('s3_acl'):
-                self.assertEqual(obj['Owner']['ID'], self.access_key)
-                self.assertEqual(obj['Owner']['DisplayName'], self.access_key)
             else:
-                self.assertIn('Owner', obj)
                 self.assertIn('ID', obj['Owner'])
-                self.assertIn('DisplayName', obj['Owner'])
+                self.assertNotIn('DisplayName', obj['Owner'])
+                if tf.cluster_info['s3api'].get('s3_acl'):
+                    self.assertEqual(obj['Owner']['ID'], self.access_key)
 
     def test_bucket(self):
         bucket = 'bucket'

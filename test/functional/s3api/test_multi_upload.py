@@ -482,8 +482,7 @@ class TestS3ApiMultiUpload(S3ApiBase):
         self.assertEqual(o.find('Size').text, str(exp_size))
         self.assertIsNotNone(o.find('StorageClass').text)
         self.assertEqual(o.find('Owner/ID').text, self.conn.user_id)
-        self.assertEqual(o.find('Owner/DisplayName').text,
-                         self.conn.user_id)
+        self.assertIsNone(o.find('Owner/DisplayName'))
 
     def test_initiate_multi_upload_error(self):
         bucket = 'bucket'

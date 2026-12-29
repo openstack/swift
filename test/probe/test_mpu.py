@@ -131,7 +131,7 @@ class TestMixedPolicyMPU(ReplProbeTest):
             u'Key': self.mpu_name,
             u'LastModified': mock.ANY,
             u'Size': expected_size,
-            u'Owner': {u'DisplayName': 'test:tester', u'ID': 'test:tester'},
+            u'Owner': {u'ID': 'test:tester'},
             u'StorageClass': 'STANDARD',
         }], resp['Contents'])
 
