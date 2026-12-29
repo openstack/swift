@@ -536,7 +536,7 @@ class TestUnboundedDrain(unittest.TestCase):
     def _run_to_the_deadline(self):
         # nr_conns stays 1: 20 fake seconds per turn pass the 30s option
         self._track_cfg_set()
-        self.worker.murder_keepalived = lambda: None
+        self.worker.murder_keepalived = lambda force=False: None
         self.worker.murder_pending = lambda: None
         fake_now = [0.0]
 
@@ -575,7 +575,7 @@ class TestUnboundedDrain(unittest.TestCase):
         # and logging.shutdown() waits for it
         self._track_cfg_set()
         self.worker.nr_conns = 1
-        self.worker.murder_keepalived = lambda: None
+        self.worker.murder_keepalived = lambda force=False: None
         self.worker.murder_pending = lambda: None
         handler = logging.Handler()
         handler.acquire()  # held until the test ends
@@ -613,7 +613,7 @@ class TestUnboundedDrain(unittest.TestCase):
                 self.worker.nr_conns = 0
 
         self.worker.wait_for_and_dispatch_events = fake_wait
-        self.worker.murder_keepalived = lambda: None
+        self.worker.murder_keepalived = lambda force=False: None
         self.worker.murder_pending = lambda: None
         fake_now = [0.0]
 
@@ -971,6 +971,30 @@ class TestEnqueueReqCloseOnWorkerThread(unittest.TestCase):
 
 
 @unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
+class TestForcedKeepaliveCleanup(unittest.TestCase):
+    def test_forced_cleanup_closes_a_live_connection_without_timeout_log(self):
+        import gunicorn
+        if gunicorn.version_info < (27, 0):
+            self.skipTest('Gunicorn 27 added forced keepalive cleanup')
+        wsgi_gunicorn.patch_gunicorn()
+        from gunicorn.workers.gthread import ThreadWorker
+        worker = ThreadWorker.__new__(ThreadWorker)
+        worker.swift_logger = debug_logger()
+        worker.poller = MagicMock()
+        worker.nr_conns = 1
+        conn = MagicMock()
+        conn.timeout = time.monotonic() + 60
+        worker.keepalived_conns = deque([conn])
+
+        worker.murder_keepalived(force=True)
+
+        self.assertEqual([], worker.swift_logger.get_lines_for_level('debug'))
+        self.assertEqual([], list(worker.keepalived_conns))
+        self.assertEqual(0, worker.nr_conns)
+        conn.close.assert_called_once_with()
+
+
+@unittest.skipIf(USE_EVENTLET, 'gunicorn is only used without eventlet')
 class TestPendingConnectionTimeout(unittest.TestCase):
     """A new connection with no data yet lives for client_timeout, as under
     eventlet. Only a connection that served a request gets keepalive.
@@ -994,6 +1018,7 @@ class TestPendingConnectionTimeout(unittest.TestCase):
 
     def _finish(self, result, client_timeout=60.0):
         conn = MagicMock()
+        conn.parser.unreader.buf.getvalue.return_value = b''
         conn.set_timeout.side_effect = lambda: setattr(
             conn, 'timeout', 'keepalive')
         fut = MagicMock()

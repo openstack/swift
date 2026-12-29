@@ -437,7 +437,7 @@ def patch_gunicorn():
 
     orig_murder_keepalived = ThreadWorker.murder_keepalived
 
-    def swift_murder_keepalived(self):
+    def swift_murder_keepalived(self, *args, **kwargs):
         swift_logger = getattr(self, 'swift_logger', None)
         if swift_logger is not None:
             now = time.monotonic()
@@ -445,7 +445,9 @@ def patch_gunicorn():
                 if conn.timeout - now <= 0:
                     swift_logger.debug(
                         'Client timed out: %s', getattr(conn, 'client', conn))
-        return orig_murder_keepalived(self)
+        # Gunicorn 27 passes force=True during shutdown. Leave calls without
+        # arguments unchanged for older supported versions.
+        return orig_murder_keepalived(self, *args, **kwargs)
 
     ThreadWorker.murder_keepalived = swift_murder_keepalived
 
