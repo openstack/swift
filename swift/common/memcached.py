@@ -229,6 +229,11 @@ class MemcacheRing(object):
     def memcache_servers(self):
         return list(self._client_cache.keys())
 
+    def _timing_since(self, metric, start_time, **kwargs):
+        timing_since = getattr(self.logger, 'timing_since', None)
+        if timing_since is not None:
+            timing_since(metric, start_time, **kwargs)
+
     def _log_error(self, server, cmd, action, msg):
         self.logger.error(
             "Error %(action)s to memcached: %(server)s"
@@ -261,7 +266,7 @@ class MemcacheRing(object):
                  'key_prefix': cmd.key_prefix, 'method': cmd.method,
                  'config_timeout': e.seconds,
                  'time_spent': tm.time() - conn_start_time})
-            self.logger.timing_since(
+            self._timing_since(
                 'memcached.' + cmd.method + '.timeout.timing',
                 conn_start_time)
         elif isinstance(e, (socket.error, MemcacheConnectionError)):
@@ -272,7 +277,7 @@ class MemcacheRing(object):
                 {'action': action, 'server': server,
                  'key_prefix': cmd.key_prefix, 'method': cmd.method,
                  'time_spent': tm.time() - conn_start_time, 'err': e})
-            self.logger.timing_since(
+            self._timing_since(
                 'memcached.' + cmd.method + '.conn_err.timing',
                 conn_start_time)
         else:
@@ -283,7 +288,7 @@ class MemcacheRing(object):
                 {'action': action, 'server': server,
                  'key_prefix': cmd.key_prefix, 'method': cmd.method,
                  'time_spent': tm.time() - conn_start_time})
-            self.logger.timing_since(
+            self._timing_since(
                 'memcached.' + cmd.method + '.errors.timing', conn_start_time)
 
         try:
